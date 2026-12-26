@@ -56,7 +56,7 @@ Coding assistant ── CC Switch ──┘           │
 Both engines run inside one process. A key that follows the active profile lets you switch providers centrally. A pinned key stays on one profile. Each request goes to one provider. Review the destination before switching because the next request can include the conversation so far.
 
 - **Providers** lets you edit a saved name, URL or key. A URL change requires re-entering the provider key.
-- **Activity** shows retries, timing, estimated costs and history details. **Sessions** shows how many requests needed folding.
+- **Activity** shows retries, timing, estimated costs and history details. Open a request’s [Reasoning section](docs/guide.md#reasoning-effort) to compare the requested effort with the provider’s report and see the share of output tokens used for reasoning. **Sessions** shows how many requests needed folding.
 - **Profiles** lets you set the history window, retry budget, concurrency and estimated daily spending limit.
 
 See [direct client and CC Switch setup](docs/guide.md#connect-a-client), [API routes](docs/guide.md#api-routes) and [provider settings](docs/guide.md#connect-a-provider).

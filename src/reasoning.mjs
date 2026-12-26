@@ -1,5 +1,15 @@
 import { encryptedReasoning, getTurnList } from './session-adapter.cjs'
 
+// Only known labels may enter diagnostics. Never capture reasoning text or
+// infer an effort setting from the token count, model name or request history.
+const effortLevels = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+export function effortLevel(data) {
+  const raw = data?.reasoning?.effort ?? data?.reasoning_effort
+  if (typeof raw !== 'string' || raw.length > 24) return
+  const value = raw.trim().toLowerCase()
+  if (effortLevels.has(value)) return value
+}
+
 // Only counters leave the request. In particular, never send provider item
 // IDs, raw transformation lists or encrypted_content to the activity feed.
 export function reasoningCounts(body) {

@@ -125,7 +125,7 @@ const prelude = new Set([
 const terminal = new Set(['response.completed', 'response.incomplete', 'response.done'])
 const failure = new Set(['error', 'response.error', 'response.failed', 'response.cancelled'])
 
-function inspect(frame, report) {
+function inspect(frame, report, reasoning) {
   let event = ''
   const data = []
   for (const line of frame
@@ -146,6 +146,7 @@ function inspect(frame, report) {
     }
   }
   const type = value?.type || event
+  if (reasoning && value) reasoning(value)
   if (report) {
     const details = providerReport(value?.response ?? value)
     if (details) report(details)
@@ -203,7 +204,7 @@ export async function forwardEvents(source, write, needsTerminal, replay = () =>
   const pending = []
   try {
     for await (const frame of frames(source)) {
-      const event = inspect(frame, replay.report)
+      const event = inspect(frame, replay.report, replay.reasoning)
       if (event.usage) onUsage(event.usage)
       if (event.failed) replay.failure?.(event.code, event.reason)
       if (event.failed && !started) {

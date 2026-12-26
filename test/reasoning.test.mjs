@@ -4,7 +4,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { foldExcessModelTurns, providerTurnCount } from '../src/session-adapter.cjs'
-import { compatibilityError, providerReport } from '../src/reasoning.mjs'
+import { compatibilityError, effortLevel, providerReport } from '../src/reasoning.mjs'
+import { reasoningUsage } from '../src/usage.mjs'
 import { historyStore } from '../src/history.mjs'
 import { trace } from '../web/ui.js'
 
@@ -277,4 +278,24 @@ test('History separates local retention, summary counts and provider feedback', 
     /Because earlier history changed<\/dt><dd>2/
   )
   assert.doesNotMatch(trace(row), /secret-|summary-|prefix_mismatch/)
+})
+
+test('only known effort labels and consistent integer counts enter reasoning diagnostics', () => {
+  for (const level of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
+    assert.equal(effortLevel({ reasoning: { effort: level } }), level)
+    assert.equal(effortLevel({ reasoning_effort: level.toUpperCase() }), level)
+  }
+  for (const value of [null, true, {}, [], 'private', 'high'.repeat(7), '<script>']) {
+    assert.equal(effortLevel({ reasoning_effort: value }), undefined)
+  }
+  for (const tokens of [5, -1, 1.5, null, '3', NaN, Infinity, true, {}, []]) {
+    const result = reasoningUsage({
+      usage: { completion_tokens: 4, completion_tokens_details: { reasoning_tokens: tokens } },
+    })
+    assert.equal(result.outputTokens, 4)
+    assert.equal(result.reasoningTokens, undefined)
+  }
+  assert.equal(reasoningUsage({ usage: { output_tokens: -1, reasoning_tokens: 'unknown' } }), undefined)
+  assert.equal(reasoningUsage({ usage: { reasoning_tokens: 4 } }).reasoningTokens, 4)
+  assert.doesNotMatch(trace({ timeline: [], model: 'old' }), /Requested effort/)
 })

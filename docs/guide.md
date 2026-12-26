@@ -127,6 +127,18 @@ No background compaction request is made. The client must use the returned windo
 
 ![Activity showing the outcome and number of attempts for each sample request](activity.png)
 
+### Reasoning effort
+
+Open **Activity → Request details → Reasoning** on a Responses or Chat Completions request. The section appears above Timeline in all three modes. **Requested effort** is the level the gateway received from the client or intermediary. **Provider-reported effort** is the level the upstream response returned. These settings cannot establish how much computation a model performed.
+
+- **Matched** means both levels are present and equal. **Mismatch** means they differ. Check the client, any intermediary, and provider settings before drawing conclusions.
+- **Unverified** means the gateway lacks a recognized level on one or both sides. **Pending** means the request is still active. A provider can report token counts without returning an effort level.
+- **Reasoning share** divides reasoning tokens by total output tokens in the same provider usage report. For example, 280 out of 342 is 81.9%. A dash means a usable ratio is unavailable. Zero is shown only when reported. Large or encoded JSON may pass through without inspection.
+
+After retries this section describes the latest attempt. Usage and cost above it can cover multiple attempts. The gateway never adds reasoning tokens to the output total a second time. It leaves request settings and streaming options unchanged. A provider may omit usage when streaming.
+
+Activity, its export, the optional log and scoped statistics can include recognized effort labels and counts. No reasoning text or encrypted contents are recorded in this section. **History → Encrypted reasoning** separately tracks the handling of older conversation items.
+
 ### Reading History
 
 In **Activity → Request details**, expand **History** below **Estimated cost**. When usage is unavailable, History follows the last available field. This row appears for requests processed by TurnSafe, including Combined mode. Click it or use Enter or Space. The drawer stays expanded as results arrive.

@@ -34,9 +34,17 @@ const mock = http.createServer((req, res) => {
     res.writeHead(403, { 'content-type': 'application/json' }).end('{"error":{"code":"client_not_allowed"}}')
   else if (calls === 5) {
     finishFold = () =>
-      res
-        .writeHead(200, { 'content-type': 'application/json' })
-        .end('{"status":"completed","usage":{"input_tokens":39619,"output_tokens":342}}')
+      res.writeHead(200, { 'content-type': 'application/json' }).end(
+        JSON.stringify({
+          status: 'completed',
+          reasoning: { effort: 'medium' },
+          usage: {
+            input_tokens: 39619,
+            output_tokens: 342,
+            output_tokens_details: { reasoning_tokens: 280 },
+          },
+        })
+      )
   } else
     res
       .writeHead(200, { 'content-type': 'text/event-stream' })
@@ -139,12 +147,13 @@ try {
     const res = await fetch(origin + '/v1/responses', {
       method: 'POST',
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-      body: JSON.stringify({ session_id: 'local-browser-test', input }),
+      body: JSON.stringify({ session_id: 'local-browser-test', input, reasoning: { effort: 'xhigh' } }),
     })
     assert.equal(res.status, 200)
     await res.text()
   }
   const replies = n => Array.from({ length: n }, (_, i) => ({ role: 'assistant', content: 'ok-' + i }))
+  const effort = page.locator('#drawer .effort')
   const history = page.locator('.history-details')
   const summary = history.locator('summary')
   const screenshotHistory = async name => {
@@ -165,6 +174,8 @@ try {
     await history.evaluate(d => d.previousElementSibling.lastElementChild.firstElementChild.textContent),
     'Estimated cost'
   )
+  await effort.getByText('Unverified', { exact: true }).waitFor()
+  assert.match(await effort.innerText(), /Not reported/)
   await screenshotHistory('history-collapsed')
   await summary.focus()
   await page.keyboard.press('Enter')
@@ -204,6 +215,8 @@ try {
   await summary.click()
   await history.getByText('204 items converted').waitFor()
   await history.getByText('Pending', { exact: true }).waitFor()
+  await effort.locator('.pending').waitFor()
+  assert.match(await effort.innerText(), /xhigh/)
   await summary.focus()
   finishFold()
   await pending
@@ -219,12 +232,17 @@ try {
   assert.match(await history.innerText(), /Removed by provider\s+Unknown/)
   assert.doesNotMatch(await history.innerText(), /private|recent-1/)
   assert.match(await page.locator('.timeline').innerText(), /Folded 109 turns · 80 unchanged/)
+  await effort.locator('.mismatch').waitFor()
+  assert.match(await effort.innerText(), /xhigh.*medium.*280.*342.*81[.]9%/s)
   await screenshotHistory('history-folded')
   for (const width of [320, 375, 768, 1440]) {
     await page.setViewportSize({ width, height: width < 768 ? 812 : 960 })
     await sizeCheck()
     assert.ok(await page.locator('#drawer').evaluate(el => el.scrollWidth <= el.clientWidth + 1))
     if (width === 375) await screenshotHistory('history-mobile')
+    if (process.env.GATEWAY_SCREENSHOTS && [375, 1440].includes(width)) {
+      await effort.screenshot({ path: join(process.env.GATEWAY_SCREENSHOTS, 'effort-' + width + '.png') })
+    }
   }
   await summary.press('Space')
   assert.equal(await history.evaluate(d => d.open), false)

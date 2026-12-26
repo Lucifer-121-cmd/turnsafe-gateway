@@ -179,6 +179,17 @@ export function activity(changed, log, { usage, health } = {}) {
       model(name) {
         row.model = clean(name, provider, token)
       },
+      requestedEffort(requested) {
+        row.reasoning = { requested }
+      },
+      responseReasoning(level, counts) {
+        const info = row.reasoning
+        if (level) info.reported = level
+        // Stream snapshots are cumulative. Keep counts from one snapshot
+        // together so the share never combines different output totals.
+        if (counts) Object.assign(info, counts)
+        changed()
+      },
       estimates(detail) {
         row.contextEstimate = detail
         changed()
@@ -272,6 +283,7 @@ export function activity(changed, log, { usage, health } = {}) {
         delete row.providerStatus
         delete row.providerCode
         delete row.providerReport
+        if (row.reasoning) row.reasoning = { requested: row.reasoning.requested }
         delete row.lastFailureCause
         row.status = 'Sending'
         inc('attempts')
