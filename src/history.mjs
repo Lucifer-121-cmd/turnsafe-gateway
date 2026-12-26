@@ -1,0 +1,275 @@
+import fs from 'node:fs'
+import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { atomicWrite, privateRead, check } from './storage.mjs'
+import { reasoningCounts } from './reasoning.mjs'
+import {
+  getTurnList,
+  providerTurnCount,
+  foldExcessModelTurns,
+  readRequestKey,
+  synthesizeSessionKey,
+  safeSessionKey,
+} from './session-adapter.cjs'
+
+const fingerprint = values => createHash('sha256').update(JSON.stringify(values)).digest('hex').slice(0, 32)
+const numericFields = [
+  'lastAt',
+  'requests',
+  'folds',
+  'corrections',
+  'original',
+  'forwarded',
+  'peak',
+  'errors',
+]
+const maxEntries = 1000
+
+// A single owner for all local counters. Persist no provider credentials,
+// prompts, request bodies, raw session identifiers or actual history.
+export function historyStore(dir, { capacity = maxEntries, warn = console.warn } = {}) {
+  const file = join(dir, 'sessions.json')
+  const rows = new Map()
+  let timer,
+    dirty = false
+  if (fs.existsSync(file)) {
+    const data = JSON.parse(privateRead(file))
+    check(data.version === 1 && Array.isArray(data.sessions), 'Unknown sessions.json format.')
+    for (const row of data.sessions.slice(-capacity)) {
+      if (
+        !row ||
+        !['id', 'scope'].every(k => typeof row[k] === 'string' && /^[a-f0-9]{32}$/.test(row[k])) ||
+        !numericFields.every(k => Number.isSafeInteger(row[k]) && row[k] >= 0)
+      )
+        continue
+      rows.set(row.id, {
+        id: row.id,
+        scope: row.scope,
+        incremental: !!row.incremental,
+        ...Object.fromEntries(numericFields.map(k => [k, row[k]])),
+      })
+    }
+  }
+  function flush() {
+    clearTimeout(timer)
+    timer = null
+    if (!dirty) return
+    atomicWrite(file, JSON.stringify({ version: 1, sessions: [...rows.values()] }) + '\n')
+    dirty = false
+  }
+  function changed() {
+    dirty = true
+    if (!timer)
+      timer = setTimeout(() => {
+        try {
+          flush()
+        } catch {
+          warn('Could not write session counters. Check the gateway data directory.')
+        }
+      }, 750).unref()
+  }
+  function begin({
+    provider,
+    profile,
+    body,
+    headers,
+    call,
+    keyId,
+    model = '',
+    responses = 'input' in body,
+    maxBodyBytes = Infinity,
+  }) {
+    const scope = fingerprint([provider.id, provider.account, profile.id])
+    const raw = readRequestKey(body, headers) || synthesizeSessionKey(body)
+    const sid = safeSessionKey(raw) ? fingerprint([scope, keyId, raw]) : null
+    const incremental = Boolean(body.previous_response_id || body.conversation)
+    const input = getTurnList(body)
+    const before = providerTurnCount(input)
+    const rate = (provider.rates || []).find(row => row.model === model)
+    const originalEstimate = Math.ceil(Buffer.byteLength(JSON.stringify(body), 'utf8') / 4)
+    const original = responses ? reasoningCounts(body) : null
+    const trigger = responses && input.at(-1)?.type === 'compaction_trigger'
+    const passthrough = incremental || trigger
+    const policy =
+      responses && profile.foldStyle !== 'compact' ? (profile.reasoningPolicy ?? 'auto') : 'summaries'
+    // A client-supplied context_management (even null) always takes priority.
+    // No extra provider call, no change to storage or conversation identity.
+    const inject =
+      responses &&
+      !passthrough &&
+      !Object.hasOwn(body, 'context_management') &&
+      (Array.isArray(body.input) || typeof body.input === 'string') &&
+      profile.compactThreshold > 0
+    function prepare(budget, selection, native, rejectedIndex) {
+      const plan = passthrough
+        ? { body, providerTurns: before, folded: 0 }
+        : foldExcessModelTurns(body, budget, 70, profile.foldStyle, selection, rejectedIndex)
+      if (native)
+        plan.body = {
+          ...plan.body,
+          context_management: [{ type: 'compaction', compact_threshold: profile.compactThreshold }],
+        }
+      plan.native = native
+      plan.target ??= budget
+      return plan
+    }
+    let folded = prepare(profile.keepTurns, policy, inject)
+    const fallbacks = []
+    const size = plan => Buffer.byteLength(JSON.stringify(plan.body), 'utf8')
+    let length = size(folded)
+    // Markup can push a request just over the gateway's body limit. Keep
+    // the old, smaller representation available before making any attempt.
+    if (length > maxBodyBytes && folded.native) {
+      folded = prepare(profile.keepTurns, policy, false)
+      length = size(folded)
+      fallbacks.push('threshold-size')
+    }
+    if (length > maxBodyBytes && folded.preservedIndices?.size) {
+      const next = prepare(folded.target, 'summaries', folded.native)
+      const bytes = size(next)
+      if (bytes < length) {
+        folded = next
+        length = bytes
+        fallbacks.push('reasoning-size')
+      }
+    }
+    let forwardedEstimate = Math.ceil(length / 4)
+    const context = rate?.context ?? 0
+    const row = rows.get(sid) ?? { id: sid, scope, requests: 0, folds: 0, corrections: 0, errors: 0, peak: 0 }
+    row.lastAt = Date.now()
+    row.requests++
+    row.incremental = incremental
+    row.original = before
+    row.peak = Math.max(row.peak, before)
+    row.forwarded = folded.providerTurns
+    if (folded.folded) row.folds++
+    const requestNumber = row.requests
+    let foldCount = row.folds
+    if (sid) {
+      rows.delete(sid)
+      rows.set(sid, row)
+      while (rows.size > capacity) rows.delete(rows.keys().next().value)
+      changed()
+    }
+    const record = reason =>
+      call.history({
+        session: sid?.slice(0, 12) ?? null,
+        original: before,
+        forwarded: folded.providerTurns,
+        folded: folded.folded,
+        keepTurns: profile.keepTurns,
+        effectiveKeepTurns: folded.target,
+        // Capture the counters here so looking at an older request never
+        // attributes later requests or a changed profile to that fold.
+        sessionFolds: sid ? foldCount : null,
+        sessionRequests: sid ? requestNumber : null,
+        audit: folded.audit,
+        ...(responses && {
+          reasoning: {
+            policy: passthrough ? 'unchanged' : policy,
+            received: original.encrypted,
+            kept: reasoningCounts(folded.body).encrypted,
+            olderKept: folded.preservedIndices?.size ?? 0,
+            olderSummaries: folded.olderSummaries ?? 0,
+            checkpoints: original.checkpoints,
+            threshold: folded.native ? profile.compactThreshold : 0,
+            clientManaged: trigger || Object.hasOwn(body, 'context_management'),
+            fallbacks: [...fallbacks],
+          },
+        }),
+        incremental,
+        estimatedTokens: forwardedEstimate,
+        originalEstimate,
+        context,
+        contextPercent: context ? Math.round((100 * forwardedEstimate) / context) : null,
+        reason,
+      })
+    const initialReason = () =>
+      incremental
+        ? 'incremental'
+        : trigger
+          ? 'compaction trigger'
+          : folded.folded
+            ? profile.foldStyle
+            : 'unchanged'
+    record(initialReason())
+    return {
+      prepared: folded.body,
+      // Rebuild from this request's original input. Keep the tail, identifiers
+      // and any client-managed settings intact. Never retry a changed payload
+      // under the same idempotency key or outside the delivery attempt budget.
+      correct(previousBytes, cause = 'context', index, accept = () => true) {
+        if (passthrough || Object.hasOwn(headers, 'idempotency-key')) return
+        let next, fallback
+        if (cause === 'compaction' && folded.native) {
+          next = { ...folded, body: { ...folded.body }, native: false }
+          delete next.body.context_management
+          fallback = 'threshold-rejected'
+        } else if ((cause === 'reasoning' || cause === 'context') && folded.preservedIndices?.size) {
+          // One compatibility retry per request. If the error specifically
+          // identifies an older record, leave every other opaque item alone.
+          if (fallbacks.some(s => s.startsWith('reasoning-'))) return
+          if (index !== undefined) {
+            if (!folded.preservedIndices.has(index)) return
+            next = prepare(folded.target, 'auto', folded.native, index)
+            fallback = 'reasoning-item'
+          } else {
+            next = prepare(folded.target, 'summaries', folded.native)
+            fallback = cause === 'context' ? 'reasoning-context' : 'reasoning-rejected'
+          }
+        } else if (cause === 'context' && profile.foldStyle === 'compact' && folded.target > 4) {
+          const smaller = Math.max(4, Math.floor(Math.min(folded.target, folded.providerTurns) / 2))
+          next = prepare(smaller, 'summaries', folded.native)
+          if (!next.folded || next.providerTurns >= folded.providerTurns) return
+        } else return
+        const bytes = Buffer.from(JSON.stringify(next.body))
+        if (
+          bytes.length > maxBodyBytes ||
+          (cause === 'context' && bytes.length >= previousBytes.length) ||
+          bytes.equals(previousBytes) ||
+          !accept(bytes.length)
+        )
+          return
+        if (fallback) fallbacks.push(fallback)
+        if (next.folded && !folded.folded) {
+          row.folds++
+          foldCount++
+        }
+        folded = next
+        row.corrections++
+        const nextEstimate = Math.ceil(bytes.length / 4)
+        forwardedEstimate = nextEstimate
+        if (row.requests === requestNumber) {
+          row.forwarded = next.providerTurns
+          row.estimatedTokens = nextEstimate
+          row.contextPercent = context ? Math.round((100 * nextEstimate) / context) : null
+        }
+        record(fallback ? initialReason() : 'shorter context')
+        if (sid) changed()
+        return bytes
+      },
+      finish(success) {
+        if (sid && !success) {
+          row.errors++
+          changed()
+        }
+      },
+    }
+  }
+  function snapshot(routes, limit = 100) {
+    const scopes = new Map(
+      routes.map(({ provider, profile }) => [
+        fingerprint([provider.id, provider.account, profile.id]),
+        { providerId: provider.id, profileId: profile.id },
+      ])
+    )
+    const result = []
+    for (const { scope, id, ...data } of [...rows.values()].reverse()) {
+      if (!scopes.has(scope)) continue
+      result.push({ ...scopes.get(scope), id: id.slice(0, 12), ...data })
+      if (result.length >= limit) break
+    }
+    return result
+  }
+  return { begin, snapshot, flush }
+}
