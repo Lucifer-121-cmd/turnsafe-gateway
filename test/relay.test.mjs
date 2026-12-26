@@ -59,7 +59,7 @@ async function harness(t, handler, settings = {}) {
         log.results.push(status)
       },
     }
-    return relay(req, res, {
+    log.done = relay(req, res, {
       provider: { baseUrl: upstream + '/openai/v1/', apiKey: 'provider-secret' },
       retry,
       call,
@@ -81,6 +81,16 @@ async function harness(t, handler, settings = {}) {
       signal,
     })
   return { send, address, requests, calls, shutdown }
+}
+
+// A client may consume the last byte before the server finishes its response
+// and records telemetry. Wait for the relay itself before reading final status.
+async function assertResults(calls, ...expected) {
+  await Promise.all(calls.map(call => call.done))
+  assert.deepEqual(
+    calls.map(call => call.results),
+    expected.map(status => [status])
+  )
 }
 
 test('replays exact body, URL and API headers through 429, 503, 529 and queue errors', async t => {
@@ -118,7 +128,7 @@ test('replays exact body, URL and API headers through 429, 503, 529 and queue er
   )
   assert.equal(calls[0].retries[0].delay, 35)
   assert.equal(calls[0].received, 1)
-  assert.deepEqual(calls[0].results, ['200 OK'])
+  await assertResults(calls, '200 OK')
 })
 
 const streaming = '{"model":"model","stream":true}'
@@ -158,7 +168,7 @@ test('keeps SSE alive across pre-token EOF and an in-band queue error, hides fai
     ['stream', 'gateway_queue_full']
   )
   assert.equal(calls[0].received, 1)
-  assert.deepEqual(calls[0].results, ['200 OK'])
+  await assertResults(calls, '200 OK')
 })
 
 test('role-only chat delta is not a token, compressed event stream is decoded', async t => {
@@ -171,7 +181,7 @@ test('role-only chat delta is not a token, compressed event stream is decoded', 
   const response = await send(streaming, '/chat/completions')
   assert.equal(await response.text(), answer)
   assert.equal(calls[0].attempts, 2)
-  assert.deepEqual(calls[0].results, ['200 OK'])
+  await assertResults(calls, '200 OK')
 })
 
 test('after content starts a broken stream gets one complete error frame and no replay', async t => {
@@ -184,7 +194,7 @@ test('after content starts a broken stream gets one complete error frame and no 
   assert.match(tail, /^event: error\ndata: [^\n]+\n\n$/)
   assert.equal(JSON.parse(tail.split('data: ')[1]).type, 'error')
   assert.equal(calls[0].attempts, 1)
-  assert.deepEqual(calls[0].results, ['STREAM ERR'])
+  await assertResults(calls, 'STREAM ERR')
 })
 
 test('timeouts and connection resets before any response are retryable', async t => {
@@ -203,7 +213,7 @@ test('timeouts and connection resets before any response are retryable', async t
     calls[0].retries.map(r => r.cause),
     ['network', 'timeout', 'timeout']
   )
-  assert.deepEqual(calls[0].results, ['200 OK'])
+  await assertResults(calls, '200 OK')
 })
 
 test('permanent upstream errors pass through, retry limits and Retry-After are enforced', async t => {
@@ -231,7 +241,7 @@ test('permanent upstream errors pass through, retry limits and Retry-After are e
     calls.map(c => c.attempts),
     [1, 1, 2]
   )
-  assert.deepEqual(calls[2].results, ['503 Service Unavailable'])
+  await assertResults(calls, '400 Bad Request', '429 Too Many Requests', '503 Service Unavailable')
 })
 
 test('deadline applies to an open handshake with heartbeats', async t => {
@@ -242,7 +252,7 @@ test('deadline applies to an open handshake with heartbeats', async t => {
   const text = await (await send(streaming)).text()
   assert.match(text, /event: error\ndata: .*"code":"timeout".*\n\n$/)
   assert.doesNotMatch(text, /response.created/)
-  assert.deepEqual(calls[0].results, ['STREAM ERR'])
+  await assertResults(calls, 'STREAM ERR')
 })
 
 test('client disconnection interrupts backoff, concurrent traffic remains independent', async t => {
@@ -258,11 +268,7 @@ test('client disconnection interrupts backoff, concurrent traffic remains indepe
   await send(streaming, '/responses', controller.signal)
   controller.abort()
   assert.equal(await (await send('{}')).text(), '{}')
-  for (let i = 0; i < 30 && !calls[0].results.length; i++) await sleep(5)
-  assert.deepEqual(
-    calls.map(c => c.results),
-    [['CLIENT GONE'], ['200 OK']]
-  )
+  await assertResults(calls, 'CLIENT GONE', '200 OK')
   assert.deepEqual(
     calls.map(c => c.attempts),
     [1, 1]
@@ -340,7 +346,7 @@ test('a pre-token socket reset is hidden and a permanent stream error is preserv
     calls[0].retries.map(r => r.cause),
     ['stream']
   )
-  assert.deepEqual(calls[0].results, ['STREAM ERR'])
+  await assertResults(calls, 'STREAM ERR')
 })
 
 test('server shutdown cancels an in-flight upstream and settles telemetry exactly once', async t => {
@@ -350,7 +356,7 @@ test('server shutdown cancels an in-flight upstream and settles telemetry exactl
   const response = await send(streaming)
   shutdown.abort()
   assert.match(await response.text(), /event: error\ndata: .*stopping/)
-  assert.deepEqual(calls[0].results, ['STOPPED'])
+  await assertResults(calls, 'STOPPED')
   assert.equal(calls[0].received, 0)
 })
 
@@ -365,7 +371,7 @@ test('a committed stream can outlive its initial retry budget', async t => {
     { maxWaitMs: 115, maxAttempts: DEFAULT_RETRY.maxAttempts }
   )
   assert.equal(await (await send(streaming)).text(), delta + completed)
-  assert.deepEqual(calls[0].results, ['200 OK'])
+  await assertResults(calls, '200 OK')
 })
 
 test('over-limit chunked requests never reach the upstream', async t => {
@@ -399,7 +405,7 @@ test('an explicit failure after the first token is forwarded exactly once', asyn
   const { send, calls } = await harness(t, res => res.writeHead(200, sse).end(delta + failure))
   assert.equal(await (await send(streaming)).text(), delta + failure)
   assert.equal(calls[0].attempts, 1)
-  assert.deepEqual(calls[0].results, ['STREAM ERR'])
+  await assertResults(calls, 'STREAM ERR')
 })
 
 test('HTTP 400 upstream_error retries only when no permanent provider error is present', async t => {
@@ -425,5 +431,5 @@ test('structured upstream errors after text delivery never cause a second submis
   const { send, requests, calls } = await harness(t, res => res.writeHead(200, sse).end(delta + failure))
   assert.equal(await (await send(streaming)).text(), delta + failure)
   assert.equal(requests.length, 1)
-  assert.deepEqual(calls[0].results, ['STREAM ERR'])
+  await assertResults(calls, 'STREAM ERR')
 })
