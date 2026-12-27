@@ -1,9 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Activity now compares requested and provider-reported reasoning effort for Responses and Chat Completions. Request details show reasoning tokens and their share of reported output for the latest attempt, including streaming calls.
-
 ## 1.3.0 · TurnSafe Gateway
 
 The first combined release in the TurnSafe repository brings RelayDesk delivery, TurnSafe history folding, saved providers and a local dashboard together. Versions 1.0 through 1.2 below describe the development builds of Unified Gateway. For the older standalone proxy, see the [legacy branch](https://github.com/Lucifer-121-cmd/turnsafe-gateway/tree/legacy).

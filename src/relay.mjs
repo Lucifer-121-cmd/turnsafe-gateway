@@ -13,8 +13,8 @@ import {
   knownProviderCode,
   Pushback,
 } from './stream.mjs'
-import { extractUsage, reasoningUsage } from './usage.mjs'
-import { compatibilityError, effortLevel, providerReport } from './reasoning.mjs'
+import { extractUsage } from './usage.mjs'
+import { compatibilityError, providerReport } from './reasoning.mjs'
 
 export const DEFAULT_RETRY = Object.freeze({
   maxWaitMs: 900_000,
@@ -260,7 +260,6 @@ async function transfer(response, write, expectAnswer, replay) {
     }
   }
   if (data) {
-    replay.reasoning?.(data)
     const usage = extractUsage(data)
     if (usage) replay.usage?.(usage)
     if (replay.report) {
@@ -369,7 +368,6 @@ export async function relay(
     const delivery = profile?.mode !== 'turnsafe' && (expectAnswer || ['GET', 'HEAD'].includes(req.method))
     const needsHistory = expectAnswer && profile && profile.mode !== 'relaydesk'
     const { model, stream, parsed } = metadata(body, req, needsHistory)
-    if (expectAnswer) call.requestedEffort?.(effortLevel(parsed))
     const selectedModel = typeof model === 'string' && model ? model : provider.model
     if (selectedModel) call.model(selectedModel)
     if (needsHistory) {
@@ -456,13 +454,6 @@ export async function relay(
         return true
       }
       replay.usage = detail => call.usage?.(detail)
-      if (expectAnswer && call.responseReasoning) {
-        replay.reasoning = data => {
-          const level = effortLevel(data?.response ?? data?.completion ?? data)
-          const counts = reasoningUsage(data)
-          if (level || counts) call.responseReasoning(level, counts)
-        }
-      }
       replay.failure = (code, reason) => call.providerError?.(code, reason)
       replay.terminal = event => call.terminal?.(event)
       if (responses || standalone) replay.report = report => call.providerReport?.(report)

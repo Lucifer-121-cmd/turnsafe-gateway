@@ -387,36 +387,6 @@ function historyDetails(row, sessions, config) {
     </div></details>`
 }
 
-function effortDetails(row) {
-  if (!row.reasoning) return ''
-  const { requested, reported, reasoningTokens, outputTokens } = row.reasoning
-  const pending = row.outcome === 'active'
-  const missing = pending ? 'Pending' : 'Not reported'
-  let status = 'Unverified'
-  if (pending) status = 'Pending'
-  else if (requested && reported) status = requested === reported ? 'Matched' : 'Mismatch'
-  const share =
-    reasoningTokens != null && outputTokens > 0
-      ? ((100 * reasoningTokens) / outputTokens).toFixed(1) + '%'
-      : '—'
-  const details = [
-    ['Requested effort', requested ?? 'Not specified'],
-    ['Provider-reported effort', reported ?? missing],
-    ['Reasoning tokens', reasoningTokens == null ? missing : num(reasoningTokens)],
-    ['Total output tokens', outputTokens == null ? missing : num(outputTokens)],
-    ['Reasoning share', share],
-  ]
-  let note = 'These settings cannot confirm how much computation the model used.'
-  if (pending) note = 'Waiting for the response to finish.'
-  else if (status === 'Unverified')
-    note = 'Both effort levels are needed for comparison. Token counts alone cannot identify effort.'
-  return `<section class="effort" aria-label="Reasoning">
-    <div class="between"><h3>Reasoning</h3><span class="badge ${status.toLowerCase()}">${status}</span></div>
-    ${facts(details)}
-    <small>${row.tries > 1 ? 'Latest attempt only. ' : ''}${note}</small>
-  </section>`
-}
-
 function timelineEvent(e) {
   if (e.engine !== 'TurnSafe' || e.original == null) return e.event
   if (e.event === 'incremental') return 'Partial history left unchanged'
@@ -473,7 +443,6 @@ export function trace(row, sessions, config) {
       ['Estimated cost', row.usage.priced ? '$' + row.usage.usd.toFixed(6) : 'Unpriced']
     )
   return `<div class="stack"><div class="request-facts">${facts(details)}${historyDetails(row, sessions, config)}</div>
-    ${effortDetails(row)}
     <div class="timeline-title"><h3>Timeline</h3><small>Time since request started</small></div>
     <ol class="timeline">${row.timeline.map(e => `<li><time>${duration(e.ms)}</time><div><strong>${esc(e.engine)}</strong><p>${esc(timelineEvent(e))}${e.delay ? ' · ' + duration(e.delay) : ''}</p></div></li>`).join('')}</ol></div>`
 }

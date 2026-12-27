@@ -1206,43 +1206,6 @@ dialog[open] {
 .choice {
   justify-content: space-between;
 }
-.effort {
-  padding: 16px;
-  background: #f4f7fc;
-  border: 1px solid #dce4f3;
-  border-radius: 12px;
-}
-.effort .badge {
-  color: var(--sub);
-  background: #e4e9f0;
-}
-.effort .matched {
-  color: #136045;
-  background: #d8f3e6;
-}
-.effort .mismatch {
-  color: #8a4209;
-  background: #ffebce;
-}
-.effort dl div {
-  padding: 6px 0;
-  border: none;
-}
-.effort dt {
-  color: var(--sub);
-}
-.effort dd {
-  flex-shrink: 0;
-  max-width: 46%;
-}
-.effort small {
-  border-top: 1px solid #d6dfed;
-  margin-top: 6px;
-  padding-top: 10px;
-}
-.effort dl {
-  margin-top: 8px;
-}
 .history-details {
   margin-top: 11px;
   border-top: 1px solid var(--hair);

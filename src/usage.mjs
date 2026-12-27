@@ -7,26 +7,8 @@ const version = 1
 const dayKey = () => new Date().toISOString().slice(0, 10)
 const validCount = value => Number.isSafeInteger(value) && value >= 0 && value <= 1000000000
 export const tokenEstimate = value => Math.ceil(Buffer.byteLength(String(value ?? ''), 'utf8') / 4)
-const usageOf = data => data?.response?.usage ?? data?.usage ?? data?.completion?.usage
-
-// A provider can supply output details without an input count. Keep these
-// observations separate from accounting, which needs both totals.
-export function reasoningUsage(data) {
-  const usage = usageOf(data)
-  if (!usage) return
-  const output = usage.output_tokens ?? usage.completion_tokens ?? usage.outputTokens
-  const tokens =
-    usage.output_tokens_details?.reasoning_tokens ??
-    usage.completion_tokens_details?.reasoning_tokens ??
-    usage.reasoning_tokens
-  const outputTokens = validCount(output) ? output : undefined
-  const reasoningTokens =
-    validCount(tokens) && (outputTokens == null || tokens <= outputTokens) ? tokens : undefined
-  if (outputTokens != null || reasoningTokens != null) return { outputTokens, reasoningTokens }
-}
-
 export function extractUsage(data) {
-  const usage = usageOf(data)
+  const usage = data?.response?.usage ?? data?.usage ?? data?.completion?.usage
   if (!usage) return null
   const input = Number(usage.input_tokens ?? usage.prompt_tokens ?? usage.inputTokens)
   const output = Number(usage.output_tokens ?? usage.completion_tokens ?? usage.outputTokens)
