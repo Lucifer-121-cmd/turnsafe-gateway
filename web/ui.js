@@ -50,7 +50,13 @@ const radio = mode => `<fieldset class="modes">
   <small>Retries may repeat billable work. Change the attempt limit in Profiles.</small>
 </fieldset>`
 
-export function providerForm(revision, p, first = false, reasoningControls = false) {
+export function providerForm(
+  revision,
+  p,
+  first = false,
+  reasoningControls = false,
+  tokenBudgetSupported = false
+) {
   const endpoints = p?.endpoints ?? ['responses', 'chat/completions']
   const rateRows = (p?.rates ?? []).map(rate => rateRow(rate)).join('')
   const actions = btn('test-provider', 'Test connection', 'plug-connected')
@@ -86,6 +92,7 @@ export function providerForm(revision, p, first = false, reasoningControls = fal
       </div>
       <div class="stack">
       ${p ? '' : radio('relaydesk')}
+      ${!p && tokenBudgetSupported ? '<small>TurnSafe and Combined can save older folded messages as private plaintext on this computer when input exceeds the profile limit.</small>' : ''}
       <div class="advanced-pair">
         ${field('breakerThreshold', 'Failures before circuit opens', p?.breakerThreshold ?? 5, 'type="number" min="1" max="30" required')}
         ${field('breakerCooldownSec', 'Circuit cooldown seconds', p?.breakerCooldownSec ?? 30, 'type="number" min="5" max="900" required')}
@@ -110,6 +117,15 @@ export const rateRow = rate => `<div class="rate-row">
   <button type="button" class="icon-btn danger" data-do="remove-rate" aria-label="Remove model pricing">${icon('x')}</button>
 </div>`
 export const reasoningModes = { auto: 'Auto', stable: 'Stable', summaries: 'Summaries' }
+export const inputLimit = (config, profile) =>
+  profile?.maxInputTokens ?? config.defaultMaxInputTokens ?? 230000
+export const foldNames = { lossless: 'Preserve text', standalone: 'Standalone TurnSafe', compact: 'Compact' }
+export const foldHelp = {
+  lossless: 'Keep supported text from older replies and tool results as quoted history.',
+  standalone:
+    'Reasoning items and MCP tool lists share the window with recent replies and calls. TurnSafe omits older encrypted reasoning and quotes any supplied summaries. Recent items stay intact.',
+  compact: 'Group older history into a shorter transcript. This can cut text and omit encrypted reasoning.',
+}
 export const reasoningHelp = {
   auto: 'Keep encrypted items intact as the window moves. If the provider rejects older items, TurnSafe can retry with available summaries.',
   stable:
@@ -119,6 +135,7 @@ export const reasoningHelp = {
 }
 export function profileForm(config, p) {
   const choices = config.providers.filter(row => !row.readOnly)
+  const style = p?.standaloneFolding ? 'standalone' : (p?.foldStyle ?? 'lossless')
   return `<form class="stack" id="profile-form" data-rev="${config.revision}" data-id="${esc(p?.id)}">
     ${field('name', 'Profile name', p?.name, 'required maxlength="80"')}
     <label>Provider<select name="providerId">${options(choices, p?.providerId)}</select></label>
@@ -134,15 +151,24 @@ export function profileForm(config, p) {
     </div>
     ${field('outputReserve', 'Tokens reserved per request for spending checks', p?.outputReserve ?? 4096, 'type="number" min="1" max="10000000" required')}
     <div class="stack" data-history>
-      ${field('keepTurns', 'Native history budget', p?.keepTurns ?? 80, 'type="number" min="4" max="10000" required')}
-      <label>Older history<select name="foldStyle">${options(
+      <label>Start folding after (turns)<input name="keepTurns" value="${esc(p?.keepTurns ?? 80)}" type="number" min="4" max="10000" required aria-describedby="turn-help">
+        <small id="turn-help">Each assistant reply or tool call counts once. The gateway checks every full request, including resumed chats.</small>
+      </label>
+      ${
+        config.tokenBudgetSupported
+          ? `<label>Maximum input tokens<input name="maxInputTokens" value="${esc(p?.maxInputTokens)}" type="number" min="1" max="240000" step="1" placeholder="${esc(inputLimit(config))}" aria-describedby="budget-help">
+        <small id="budget-help">Enter 1 to 240,000 or leave blank for the gateway default (${esc(num(inputLimit(config)))}). TurnSafe saves older folded items as private plaintext on this computer when needed. It blocks requests that still exceed it.</small>
+      </label>`
+          : ''
+      }
+      <label>Older history<select name="foldStyle" aria-describedby="fold-help">${options(
         [
-          { id: 'lossless', name: 'Preserve text' },
+          { id: 'lossless', name: foldNames.lossless },
+          ...(config.standaloneFoldingSupported ? [{ id: 'standalone', name: foldNames.standalone }] : []),
           { id: 'compact', name: 'Compact · may discard content' },
         ],
-        p?.foldStyle
-      )}</select></label>
-      <small>Older replies and tool results become quoted history. Compact mode can shorten text and omit older encrypted reasoning.</small>
+        style
+      )}</select><small id="fold-help">${esc(foldHelp[style])}</small></label>
       ${
         config.reasoningControls
           ? `<div data-responses-settings class="stack">
@@ -202,7 +228,10 @@ function foldReport(history, compact) {
   }
   if (!compact && a.textParts) {
     const matched = `${num(a.textKept)} of ${num(a.textParts)}`
-    changes.push(['Text parts kept exactly', a.textKept === a.textParts ? matched + ' (100%)' : matched])
+    const label = history.budget?.evictedItems
+      ? 'Exact text matches before eviction'
+      : 'Text parts kept exactly'
+    changes.push([label, a.textKept === a.textParts ? matched + ' (100%)' : matched])
   }
   if (!compact) {
     addCount('Images and file references kept', a.mediaKept)
@@ -301,6 +330,73 @@ function reasoningDetails(row) {
     ${notes.map(note => `<small>${esc(note)}</small>`).join('')}</div>`
 }
 
+function windowDetails(h) {
+  const s = h.structured
+  if (!s || !h.folded) return ''
+  const parts = [turns(h.forwarded)]
+  if (s.reasoning) parts.push(num(s.reasoning) + (s.reasoning === 1 ? ' reasoning item' : ' reasoning items'))
+  if (s.toolLists) parts.push(num(s.toolLists) + (s.toolLists === 1 ? ' MCP tool list' : ' MCP tool lists'))
+  const results = s.toolResults
+    ? ' Tool results stay with their calls and use no extra space in this count.'
+    : ''
+  return '<small>The recent window includes ' + esc(parts.join(' + ')) + '.' + results + '</small>'
+}
+
+function preparedItems(h) {
+  const s = h.structured
+  if (!s) return ''
+  const entries = [
+    ['Assistant replies', num(s.replies)],
+    ['Tool calls', num(s.toolCalls)],
+    ['Tool results', num(s.toolResults)],
+    ['Reasoning items', num(s.reasoning)],
+  ]
+  if (s.toolLists) entries.push(['MCP tool lists', num(s.toolLists)])
+  return `<div class="fold-report"><strong>Structured items in this request</strong>${facts(entries)}</div>`
+}
+
+function budgetNotice(budget) {
+  if (budget?.archiveFailed)
+    return '<p class="notice error">HTTP 507 · TurnSafe could not save the older items. It stopped before sending this attempt. Check free space and data directory permissions.</p>'
+  if (budget?.blocked)
+    return '<p class="notice error">HTTP 413 · TurnSafe blocked this request locally because the estimated input exceeds the token limit. Nothing was sent to the provider. Shorten the input and try again.</p>'
+  if (budget?.nearLimit)
+    return `<p class="notice">${icon('alert-triangle')} Near the input limit. The prepared request uses an estimated ${esc(num(budget.estimatedInputTokens))} of ${esc(num(budget.maxInputTokens))} tokens (at least 85%).</p>`
+  return ''
+}
+
+function budgetDetails(row) {
+  const budget = row.history.budget
+  if (!budget) return ''
+  const entries = [
+    ['Original input estimate', num(budget.originalInputTokens)],
+    ['Prepared input estimate', num(budget.estimatedInputTokens)],
+    ['Maximum input tokens', num(budget.maxInputTokens)],
+  ]
+  if (Number.isSafeInteger(row.reportedInputTokens) && row.reportedInputTokens >= 0)
+    entries.push(['Provider-reported input · last attempt', num(row.reportedInputTokens)])
+  entries.push([
+    budget.archiveSaved === false ? 'Items selected for archiving' : 'Older items omitted',
+    num(budget.evictedItems),
+  ])
+  return `<div class="fold-report"><strong>Input token budget</strong>${facts(entries)}
+    ${budget.evictedItems && !budget.blocked && budget.archiveSaved !== false ? '<small>TurnSafe saved the omitted items locally as private plaintext. It does not add them back automatically. Text checks run before archiving.</small>' : ''}</div>`
+}
+
+function limitNotice(row) {
+  if (row.providerCode === 'session_request_limit_exceeded')
+    return '<p class="notice error">The provider rejected this session at its request limit. Folding changes the history in a request. It cannot reset the provider’s session counter.</p>'
+  if (row.providerCode !== 'session_turn_limit_exceeded') return ''
+  const h = row.history
+  const reported = row.reportedTurns == null ? '' : ' It reported ' + turns(row.reportedTurns) + '.'
+  const detail = h?.incremental
+    ? 'The client referenced earlier history, so TurnSafe could only see part of the conversation.'
+    : h?.folded
+      ? `TurnSafe folded this request from ${num(h.original)} to ${turns(h.forwarded)} by its local count. The provider may count differently or keep its own history.`
+      : 'The provider may count differently or keep its own history.'
+  return `<p class="notice error">The provider rejected this session at its turn limit.${esc(reported)} ${esc(detail)}</p>`
+}
+
 function historyDetails(row, sessions, config) {
   const h = row.history
   if (!h) return ''
@@ -325,9 +421,18 @@ function historyDetails(row, sessions, config) {
   const summary = h.incremental ? 'Incremental' : `${num(h.original)} → ${turns(h.forwarded)}`
   const trigger = h.reason === 'compaction trigger'
   const stable = h.reasoning?.policy === 'stable' && h.folded
-  const protectedGroup = !trigger && !h.incremental && target && h.original > target && h.forwarded !== target
+  const standalone = h.standaloneFolding
+  const windowUsed =
+    h.forwarded + (standalone && h.structured ? h.structured.reasoning + h.structured.toolLists : 0)
+  const protectedGroup = !trigger && !h.incremental && target && h.original > target && windowUsed !== target
   let title, description
-  if (trigger) {
+  if (h.budget?.archiveFailed) {
+    title = 'Archive unavailable'
+    description = 'TurnSafe could not confirm a complete local copy. This attempt stopped before delivery.'
+  } else if (h.budget?.blocked) {
+    title = 'Input token limit exceeded'
+    description = 'TurnSafe could not fit the request within the limit. It saved no items.'
+  } else if (trigger) {
     title = 'Client requested compaction'
     description = 'TurnSafe left this history intact for the provider to compact.'
   } else if (h.incremental) {
@@ -338,7 +443,9 @@ function historyDetails(row, sessions, config) {
     title = compact ? 'Older history compacted' : 'Older history folded'
     description = compact
       ? 'TurnSafe grouped older items into a transcript. Some text, media or tool details may be missing.'
-      : 'Older replies and tool activity appear as quoted history. Your saved chat stays unchanged.'
+      : h.budget?.evictedItems
+        ? 'TurnSafe quoted older replies and tool activity before applying the input limit.'
+        : 'Older replies and tool activity appear as quoted history. Your saved chat stays unchanged.'
   } else if (protectedGroup) {
     title = 'History kept together'
     description = 'TurnSafe could not safely separate the older items for this request.'
@@ -349,8 +456,18 @@ function historyDetails(row, sessions, config) {
       : 'This request contains no previous assistant replies or tool calls.'
   }
   const settings = []
-  if (h.folded) settings.push(['Folding mode', compact ? 'Compact' : 'Preserve text'])
-  if (limit && !h.incremental && !trigger)
+  if (h.folded || standalone)
+    settings.push(['Folding mode', standalone ? foldNames.standalone : compact ? 'Compact' : 'Preserve text'])
+  if (standalone && limit) {
+    settings.push(['Start folding after', turns(limit)])
+    if (h.folded)
+      settings.push([
+        'Recent window used',
+        windowUsed > limit
+          ? num(windowUsed) + ' (target ' + num(limit) + ')'
+          : num(windowUsed) + ' of ' + num(limit),
+      ])
+  } else if (limit && !h.incremental && !trigger)
     settings.push([stable ? 'Maximum recent history' : 'Rolling window', turns(limit)])
   if (h.reason === 'shorter context' && target) settings.push(['Reduced target on retry', turns(target)])
   if (count != null && requests != null)
@@ -364,7 +481,7 @@ function historyDetails(row, sessions, config) {
     ['Unchanged', h.forwarded],
     ['Folded', folded],
   ]
-  if (!stable && target && folded >= target) {
+  if (!standalone && !stable && target && folded >= target) {
     const windows = Math.floor(folded / target)
     const rest = folded % target
     settings.push([
@@ -377,17 +494,28 @@ function historyDetails(row, sessions, config) {
     <div class="history-body">
       <strong class="history-status">${esc(title)}</strong>
       <p>${esc(description)}</p>
+      ${budgetDetails(row)}
       ${h.incremental ? '' : `<dl class="history-counts">${totals.map(([key, value]) => `<div><dt>${key}</dt><dd>${esc(num(value))}</dd></div>`).join('')}</dl>`}
       ${settings.length ? facts(settings) : ''}
-      ${protectedGroup ? '<small>Linked tool calls and protected items stay together, so the unchanged count can differ from the target.</small>' : ''}
-      ${stable ? '<small>Stable mode folds a few older turns together so that more requests share the same history.</small>' : h.folded ? '<small>As new turns arrive, the oldest move out of the window. Each request can include the same older turns.</small>' : ''}
+      ${standalone ? windowDetails(h) : ''}
+      ${protectedGroup ? '<small>Linked tool calls and protected items stay together. TurnSafe also keeps at least four recent replies or calls. The window can differ from the target.</small>' : ''}
+      ${stable ? '<small>Stable mode folds a few older turns together so that more requests share the same history.</small>' : !standalone && h.folded ? '<small>As new turns arrive, the oldest move out of the window. Each request can include the same older turns.</small>' : ''}
+      ${h.folded || row.providerCode === 'session_turn_limit_exceeded' ? preparedItems(h) : ''}
       ${reasoningDetails(row)}
       ${h.folded ? foldReport(h, compact) : ''}
-      <small class="history-help">A turn is one assistant reply or tool call. User messages, tool results and reasoning do not add turns. Your client can use a separate token count for auto-compaction.</small>
+      <small class="history-help">TurnSafe counts one turn per assistant reply or tool call. Providers can count differently. Your client can also use a separate token count for auto-compaction.</small>
     </div></details>`
 }
 
-function timelineEvent(e) {
+function timelineEvent(e, tries) {
+  if (tries > 1 && e.event?.startsWith('Attempt ') && Number.isSafeInteger(e.estimatedInputTokens)) {
+    const details = [e.event, num(e.estimatedInputTokens) + ' estimated input tokens']
+    if (Number.isSafeInteger(e.reportedInputTokens) && e.reportedInputTokens >= 0)
+      details.push(num(e.reportedInputTokens) + ' reported')
+    if (Number.isSafeInteger(e.evictedItems) && e.evictedItems > 0)
+      details.push(num(e.evictedItems) + ' archived')
+    return details.join(' · ')
+  }
   if (e.engine !== 'TurnSafe' || e.original == null) return e.event
   if (e.event === 'incremental') return 'Partial history left unchanged'
   if (e.event === 'compaction trigger') return 'Client requested provider compaction'
@@ -418,7 +546,10 @@ export function trace(row, sessions, config) {
     details.push(['Reasoning items removed by provider', num(row.providerReport.removed)])
   if (row.contextEstimate)
     details.push(
-      ['Estimated input tokens', row.contextEstimate.input.toLocaleString()],
+      [
+        row.history?.budget ? 'Billing input estimate' : 'Estimated input tokens',
+        row.contextEstimate.input.toLocaleString(),
+      ],
       [
         'Approximate context',
         row.contextEstimate.context
@@ -437,14 +568,14 @@ export function trace(row, sessions, config) {
             : 'Approximate estimate',
       ],
       [
-        'Tokens',
+        row.history?.budget && row.tries > 1 ? 'Tokens across attempts' : 'Tokens',
         row.usage.input.toLocaleString() + ' input · ' + row.usage.output.toLocaleString() + ' output',
       ],
       ['Estimated cost', row.usage.priced ? '$' + row.usage.usd.toFixed(6) : 'Unpriced']
     )
-  return `<div class="stack"><div class="request-facts">${facts(details)}${historyDetails(row, sessions, config)}</div>
+  return `<div class="stack">${budgetNotice(row.history?.budget)}${limitNotice(row)}<div class="request-facts">${facts(details)}${historyDetails(row, sessions, config)}</div>
     <div class="timeline-title"><h3>Timeline</h3><small>Time since request started</small></div>
-    <ol class="timeline">${row.timeline.map(e => `<li><time>${duration(e.ms)}</time><div><strong>${esc(e.engine)}</strong><p>${esc(timelineEvent(e))}${e.delay ? ' · ' + duration(e.delay) : ''}</p></div></li>`).join('')}</ol></div>`
+    <ol class="timeline">${row.timeline.map(e => `<li><time>${duration(e.ms)}</time><div><strong>${esc(e.engine)}</strong><p>${esc(timelineEvent(e, row.tries))}${e.delay ? ' · ' + duration(e.delay) : ''}</p></div></li>`).join('')}</ol></div>`
 }
 export function chart(rows) {
   const points = rows

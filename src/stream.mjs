@@ -1,4 +1,4 @@
-import { extractUsage } from './usage.mjs'
+import { extractInputTokens, extractUsage } from './usage.mjs'
 import { compatibilityError, providerReport } from './reasoning.mjs'
 
 // Only recognized codes may appear in diagnostics. Provider error messages
@@ -21,6 +21,31 @@ const clientCodes = new Set([
 const publicCodes = new Set([...clientCodes, 'gateway_queue_full', 'server_error', 'upstream_error'])
 export const knownProviderCode = code => (publicCodes.has(code) ? code : undefined)
 export const refused = code => clientCodes.has(code)
+
+const hardLimits = new Set(['session_turn_limit_exceeded', 'session_request_limit_exceeded'])
+const limitCode = error =>
+  hardLimits.has(error?.code) ? error.code : hardLimits.has(error?.type) ? error.type : undefined
+
+// Display only a count explicitly reported in a structured turn-limit error.
+// Never use message text for retry decisions or retain it in diagnostics.
+export function reportedTurns(error) {
+  if (limitCode(error) !== 'session_turn_limit_exceeded') return
+  const message = error.message
+  if (typeof message !== 'string' || message.length > 4096) return
+  const counts = new Set()
+  const pattern = /\breached\s+(\d{1,7})\s+model\s+turns\b|已(?:回复|满)\s*(\d{1,7})\s*轮/gi
+  for (const match of message.matchAll(pattern)) counts.add(Number(match[1] ?? match[2]))
+  if (counts.size === 1) return counts.values().next().value
+}
+
+// A hard limit overrides conflicting transient or compatibility codes, even
+// if the provider wraps an error in a successful HTTP response.
+export function sessionLimit(value) {
+  for (const error of [value?.response?.error, value?.error, value]) {
+    const code = limitCode(error)
+    if (code) return { code, reportedTurns: reportedTurns(error) }
+  }
+}
 
 // Inspect structured errors only. A timeout *parameter* in a validation
 // message or an arbitrary model answer is not a reason to repeat work.
@@ -125,7 +150,7 @@ const prelude = new Set([
 const terminal = new Set(['response.completed', 'response.incomplete', 'response.done'])
 const failure = new Set(['error', 'response.error', 'response.failed', 'response.cancelled'])
 
-function inspect(frame, report) {
+function parseEvent(frame) {
   let event = ''
   const data = []
   for (const line of frame
@@ -136,22 +161,49 @@ function inspect(frame, report) {
     else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''))
   }
   const text = data.join('\n').trim()
-  if (text === '[DONE]') return { done: true }
   let value
-  if (text.startsWith('{') || text.startsWith('[')) {
+  if (text !== '[DONE]' && (text.startsWith('{') || text.startsWith('['))) {
     try {
       value = JSON.parse(text)
     } catch {
       throw new Pushback('stream')
     }
   }
+  return { event, text, value }
+}
+
+// Some 4xx responses use event framing. Inspect the bounded error body but
+// keep its HTTP status, headers and bytes intact for the client.
+export function eventSessionLimit(body, onInput) {
+  let limit
+  for (const frame of body.toString('utf8').replace(/\r\n?/g, '\n').split('\n\n')) {
+    if (!frame.includes('data:')) continue
+    try {
+      const { value } = parseEvent(frame)
+      const input = extractInputTokens(value)
+      if (input !== undefined) onInput?.(input)
+      limit ??= sessionLimit(value)
+    } catch {
+      // A malformed error frame carries no structured diagnostic.
+    }
+  }
+  return limit
+}
+
+function inspect(frame, report, onInput) {
+  const { value, text, event } = parseEvent(frame)
+  if (text === '[DONE]') return { done: true }
   const type = value?.type || event
+  const input = extractInputTokens(value)
+  if (input !== undefined) onInput?.(input)
   if (report) {
     const details = providerReport(value?.response ?? value)
     if (details) report(details)
     if (type === 'response.output_item.done' && value?.item?.type === 'compaction')
       report({ compaction: true })
   }
+  const limit = sessionLimit(value)
+  if (limit) return { failed: true, ...limit, usage: extractUsage(value) }
   const explicit = errorCause({ code: value?.code, type })
   if (failure.has(type) || failure.has(event) || value?.error || value?.response?.error || explicit) {
     const error = value?.response?.error ?? value?.error ?? value ?? text
@@ -203,9 +255,9 @@ export async function forwardEvents(source, write, needsTerminal, replay = () =>
   const pending = []
   try {
     for await (const frame of frames(source)) {
-      const event = inspect(frame, replay.report)
+      const event = inspect(frame, replay.report, replay.input)
       if (event.usage) onUsage(event.usage)
-      if (event.failed) replay.failure?.(event.code, event.reason)
+      if (event.failed) replay.failure?.(event.code, event.reason, event.reportedTurns)
       if (event.failed && !started) {
         const cause = event.context ? 'context' : (event.compatibility?.cause ?? event.reason)
         if (cause && replay(cause, event.compatibility?.index)) throw new Pushback(cause)

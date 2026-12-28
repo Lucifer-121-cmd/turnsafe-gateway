@@ -3,8 +3,10 @@ import fs from 'node:fs'
 import { join, extname } from 'node:path'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import pkg from '../package.json' with { type: 'json' }
 import { activity, feed, activityLog } from './activity.mjs'
 import { historyStore } from './history.mjs'
+import { inputTokenLimit } from './input-budget.cjs'
 import { providerHealth } from './health.mjs'
 import { usageStore } from './usage.mjs'
 import { isLocal } from './registry.mjs'
@@ -15,6 +17,7 @@ const web = fileURLToPath(new URL('../web/', import.meta.url))
 const assets = new Set([
   'index.html',
   'app.js',
+  'activity-log.js',
   'ui.js',
   'views.js',
   'style.css',
@@ -149,12 +152,14 @@ export function createGateway({
   maxInflight = 32,
   perProvider = 12,
   maxBuffered = 256 * 1024 * 1024,
+  maxInputTokens = process.env.TURNSAFE_MAX_INPUT_TOKENS,
   healthOptions = {},
   graceMs = 10000,
 }) {
   check(admin && admin.length >= 24, 'A separate management secret is required.')
   const shutdown = new AbortController()
-  const history = historyStore(dir)
+  const defaultMaxInputTokens = inputTokenLimit(maxInputTokens)
+  const history = historyStore(dir, { maxInputTokens: defaultMaxInputTokens })
   const usage = usageStore(dir)
   const health = providerHealth(healthOptions)
   const logger = logActivity ? activityLog(dir) : null
@@ -190,6 +195,10 @@ export function createGateway({
     const cfg = registry.view()
     return {
       ...cfg,
+      gatewayVersion: pkg.version,
+      standaloneFoldingSupported: true,
+      tokenBudgetSupported: true,
+      defaultMaxInputTokens,
       reasoningControls: true,
       endpoint: endpoint(),
       limits: { maxInflight, perProvider, maxBuffered },
@@ -215,6 +224,8 @@ export function createGateway({
     if (path === '/stats') {
       check(req.method === 'GET', 'Use GET for statistics.', 405)
       const stats = meter.snapshot(route)
+      const folding = profile.mode !== 'relaydesk'
+      const style = profile.standaloneFolding ? 'standalone' : profile.foldStyle
       return send(res, {
         ...stats,
         sessions: history.snapshot([route]),
@@ -222,7 +233,13 @@ export function createGateway({
           provider: provider.name,
           profile: profile.name,
           keepTurns: profile.keepTurns,
-          reasoningPolicy: profile.reasoningPolicy,
+          maxInputTokens: folding ? (profile.maxInputTokens ?? defaultMaxInputTokens) : null,
+          foldStyle: folding ? style : 'unchanged',
+          reasoningPolicy: !folding
+            ? 'unchanged'
+            : style === 'lossless'
+              ? profile.reasoningPolicy
+              : 'summaries',
           compactThreshold: profile.compactThreshold,
           mode: profile.mode,
           maxAttempts: profile.maxAttempts,
@@ -326,6 +343,7 @@ export function createGateway({
       return send(res, {
         ok: !closing,
         name: 'TurnSafe Gateway',
+        version: pkg.version,
         status: 'ok',
         relay: registry.running ? 'online' : 'stopped',
       })

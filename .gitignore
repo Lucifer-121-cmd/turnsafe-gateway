@@ -4,13 +4,17 @@ node_modules/
 *.key
 *.log
 *.jsonl
+turnsafe-activity-*.json
 data/
+fold-archive/
+dist/*.patch
 config.json
 state/
 coverage/
 *.tgz
 *.lock
 *.zip
+dist/*.sha256
 *.ugbackup
 usage.json
 sessions.json

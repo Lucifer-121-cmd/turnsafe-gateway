@@ -7,6 +7,13 @@ const version = 1
 const dayKey = () => new Date().toISOString().slice(0, 10)
 const validCount = value => Number.isSafeInteger(value) && value >= 0 && value <= 1000000000
 export const tokenEstimate = value => Math.ceil(Buffer.byteLength(String(value ?? ''), 'utf8') / 4)
+// Some providers report only the prompt count. Keep it for comparison
+// without turning partial usage into an authoritative billing record.
+export function extractInputTokens(data) {
+  const usage = data?.response?.usage ?? data?.usage ?? data?.completion?.usage
+  const input = usage?.input_tokens ?? usage?.prompt_tokens ?? usage?.inputTokens
+  return validCount(input) ? input : undefined
+}
 export function extractUsage(data) {
   const usage = data?.response?.usage ?? data?.usage ?? data?.completion?.usage
   if (!usage) return null

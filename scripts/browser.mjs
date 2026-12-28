@@ -10,6 +10,9 @@ import http from 'node:http'
 import { createGateway } from '../src/server.mjs'
 import { openRegistry } from '../src/registry.mjs'
 import { newToken } from '../src/storage.mjs'
+import { foldExcessModelTurns } from '../src/session-adapter.cjs'
+import { estimateInputTokens, planInputBudget } from '../src/input-budget.cjs'
+import pkg from '../package.json' with { type: 'json' }
 
 const require = createRequire(import.meta.url)
 let chromium
@@ -21,9 +24,15 @@ try {
 const dir = fs.mkdtempSync(join(tmpdir(), 'gateway-browser-'))
 const admin = newToken()
 const registry = openRegistry(dir)
-const service = createGateway({ registry, dir, admin })
+const service = createGateway({ registry, dir, admin, maxInputTokens: '' })
 let calls = 0
 let finishFold
+const limitResponse = JSON.stringify({
+  error: {
+    code: 'session_turn_limit_exceeded',
+    message: 'Session has reached 105 model turns. PRIVATE-ERROR',
+  },
+})
 const mock = http.createServer((req, res) => {
   req.resume()
   if (req.url.endsWith('/models'))
@@ -37,7 +46,8 @@ const mock = http.createServer((req, res) => {
       res
         .writeHead(200, { 'content-type': 'application/json' })
         .end('{"status":"completed","usage":{"input_tokens":39619,"output_tokens":342}}')
-  } else
+  } else if (calls === 7) res.writeHead(429, { 'content-type': 'application/json' }).end(limitResponse)
+  else
     res
       .writeHead(200, { 'content-type': 'text/event-stream' })
       .end(
@@ -77,6 +87,7 @@ try {
   await page.waitForSelector('#provider-form')
   assert.equal(await page.title(), 'Overview · TurnSafe Gateway')
   assert.match(await page.locator('#side .brand').innerText(), /TurnSafe Gateway/)
+  assert.equal(await page.locator('#gateway-version').innerText(), 'v' + pkg.version)
   await sizeCheck()
   await screenshot('setup')
   await page.fill('[name="name"]', 'Local fixture')
@@ -135,14 +146,41 @@ try {
   await page.keyboard.press('Escape')
   // All history samples run against the isolated local provider above.
   const token = registry.edit('reveal', { id: registry.view().keys[0].id, revision: registry.revision }).token
-  const post = async input => {
+  const downloadButton = page.getByRole('button', { name: 'Download logs', exact: true })
+  async function downloadLogs() {
+    const [download] = await Promise.all([page.waitForEvent('download'), downloadButton.click()])
+    assert.match(download.suggestedFilename(), /^turnsafe-activity-[\dTZ-]+\.json$/)
+    const text = fs.readFileSync(await download.path(), 'utf8')
+    for (const value of [
+      token,
+      admin,
+      endpoint,
+      'Local fixture',
+      'fixture-model',
+      'test-upstream',
+      'local-browser-test',
+      'private',
+      'PRIVATE-ERROR',
+      'test-file',
+      'recent-',
+      'OLD-DATA-',
+      'PROTECTED-',
+    ])
+      assert.ok(!text.includes(value), 'Private data in downloaded activity')
+    const report = JSON.parse(text)
+    assert.equal(report.gatewayVersion, pkg.version)
+    assert.equal(report.requestCount, report.requests.length)
+    assert.equal(report.requests.length, await page.locator('#recent [data-row]').count())
+    return report
+  }
+  const post = async (input, status = 200) => {
     const res = await fetch(origin + '/v1/responses', {
       method: 'POST',
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
       body: JSON.stringify({ session_id: 'local-browser-test', input }),
     })
-    assert.equal(res.status, 200)
-    await res.text()
+    assert.equal(res.status, status)
+    return res.text()
   }
   const replies = n => Array.from({ length: n }, (_, i) => ({ role: 'assistant', content: 'ok-' + i }))
   const history = page.locator('.history-details')
@@ -198,6 +236,15 @@ try {
     ),
   ])
   await page.waitForFunction(() => document.querySelectorAll('#recent [data-row]').length === 4)
+  await page.click('nav a[href="#activity"]')
+  await page.selectOption('#result-filter', 'active')
+  await page.locator('#recent [data-row]').waitFor()
+  const activeLog = await downloadLogs()
+  assert.equal(activeLog.requests.length, 1)
+  assert.equal(activeLog.requests[0].outcome, 'active')
+  assert.equal(activeLog.requests[0].history.original, 189)
+  await page.selectOption('#result-filter', '')
+  await page.click('nav a[href="#overview"]')
   await page.locator('#recent [data-do="trace"]').first().click()
   assert.equal(await summary.locator('strong').innerText(), '189 → 80 turns')
   assert.equal(await history.evaluate(d => d.open), false)
@@ -229,6 +276,169 @@ try {
   await summary.press('Space')
   assert.equal(await history.evaluate(d => d.open), false)
   await page.keyboard.press('Escape')
+
+  // Exercise the actual profile editor, local provider and Activity feed together.
+  await page.click('nav a[href="#profiles"]')
+  await page.click('[data-do="edit-profile"]')
+  const style = page.locator('[name="foldStyle"]')
+  const policy = page.locator('[name="reasoningPolicy"]')
+  const drawer = page.locator('#drawer')
+  assert.equal(await style.inputValue(), 'lossless')
+  await policy.selectOption('stable')
+  await style.selectOption('standalone')
+  assert.ok(await policy.isHidden())
+  assert.match(await page.locator('#fold-help').innerText(), /encrypted/i)
+  assert.match(await page.locator('#fold-help').innerText(), /summar/i)
+  await page.locator('#profile-form button').scrollIntoViewIfNeeded()
+  if (process.env.GATEWAY_SCREENSHOTS)
+    await drawer.screenshot({ path: join(process.env.GATEWAY_SCREENSHOTS, 'standalone-settings.png') })
+  await page.click('#profile-form button')
+  await page.locator('#confirm').waitFor()
+  assert.match(await page.locator('#confirm-info').innerText(), /older encrypted/i)
+  await page.click('#accept')
+  await drawer.waitFor({ state: 'hidden' })
+  assert.equal(registry.view().profiles[0].standaloneFolding, true)
+  assert.match(await page.locator('.record').innerText(), /Standalone TurnSafe/)
+  await page.click('[data-do="edit-profile"]')
+  assert.equal(await style.inputValue(), 'standalone')
+  assert.ok(await policy.isHidden())
+  await page.keyboard.press('Escape')
+  await page.click('nav a[href="#activity"]')
+  const resumed = [
+    ...tools,
+    ...replies(27).flatMap((reply, i) => [
+      { type: 'reasoning', encrypted_content: 'recent-' + i, summary: [] },
+      reply,
+    ]),
+  ]
+  await post(resumed)
+  await page.waitForSelector('#recent [data-row]:nth-child(5)')
+  await page.locator('#recent [data-row]').first().locator('.delivered').waitFor()
+  await page.locator('#recent [data-do="trace"]').first().click()
+  assert.equal(await summary.locator('strong').innerText(), '120 → 40 turns')
+  await summary.click()
+  const report = await history.innerText()
+  assert.match(report, /Standalone TurnSafe/)
+  assert.match(report, /80 of 80/)
+  assert.match(report, /40 turns \+ 40 reasoning items/)
+  assert.match(report, /Tool calls\s+13/)
+  assert.match(report, /Reasoning items\s+40/)
+  assert.match(report, /40 of 120/)
+  assert.doesNotMatch(report, /private|recent-1/)
+  await screenshotHistory('standalone-history')
+  await page.keyboard.press('Escape')
+  assert.equal(await post(resumed, 429), limitResponse)
+  assert.equal(calls, 7)
+  await page.waitForSelector('#recent [data-row]:nth-child(6)')
+  await page.locator('#recent [data-row]').first().locator('.failed').waitFor()
+  await page.fill('#query', 'no-matching-calls')
+  assert.ok(await downloadButton.isDisabled())
+  await page.fill('#query', 'session_turn_limit_exceeded')
+  const filtered = await downloadLogs()
+  assert.equal(filtered.requestCount, 1)
+  assert.equal(filtered.requests[0].reportedTurns, 105)
+  assert.equal(filtered.requests[0].providerCode, 'session_turn_limit_exceeded')
+  assert.equal(filtered.requests[0].history.forwarded, 40)
+  assert.equal(filtered.requests[0].history.standaloneFolding, true)
+  await page.fill('#query', '')
+  await page.locator('#recent [data-do="trace"]').first().click()
+  const warning = await page.locator('#panel .notice.error').innerText()
+  assert.match(warning, /105 turns/)
+  assert.match(warning, /120 to 40 turns/)
+  assert.doesNotMatch(await drawer.innerText(), /PRIVATE-ERROR/)
+  if (process.env.GATEWAY_SCREENSHOTS)
+    await drawer.screenshot({ path: join(process.env.GATEWAY_SCREENSHOTS, 'standalone-limit.png') })
+  await summary.click()
+  for (const width of [320, 375, 1440]) {
+    await page.setViewportSize({ width, height: width < 768 ? 812 : 960 })
+    await sizeCheck()
+    assert.ok(await drawer.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+    if (width === 375) await screenshotHistory('standalone-mobile')
+  }
+  await page.keyboard.press('Escape')
+  await page.click('nav a[href="#profiles"]')
+  await page.click('[data-do="edit-profile"]')
+  await style.selectOption('lossless')
+  assert.ok(await policy.isVisible())
+  assert.equal(await policy.inputValue(), 'stable')
+  await policy.selectOption('auto')
+  const cap = page.locator('[name="maxInputTokens"]')
+  assert.equal(await cap.getAttribute('placeholder'), '230000')
+  assert.equal(await cap.inputValue(), '')
+  await cap.fill('240001')
+  assert.equal(await cap.evaluate(input => input.checkValidity()), false)
+  // The estimate includes the message that replaces the oldest quote.
+  const oversized = [{ role: 'assistant', content: 'OLD-DATA-'.repeat(2000) }, ...replies(80)]
+  const folded = foldExcessModelTurns({ session_id: 'local-browser-test', input: oversized }).body
+  const fitted = planInputBudget(folded, estimateInputTokens(folded) - 1)
+  assert.equal(fitted.budget.evictedItems, 1)
+  const limit = String(fitted.budget.estimatedInputTokens)
+  await cap.fill(limit)
+  await page.click('#profile-form button')
+  await page.click('#accept')
+  await drawer.waitFor({ state: 'hidden' })
+  assert.equal(registry.view().profiles[0].standaloneFolding, false)
+  assert.equal(registry.view().profiles[0].maxInputTokens, Number(limit))
+  await page.click('nav a[href="#activity"]')
+  await post(oversized)
+  assert.equal(calls, 8)
+  await page.waitForSelector('#recent [data-row]:nth-child(7)')
+  await page.locator('#recent [data-row]').first().locator('.delivered').waitFor()
+  await page.locator('#recent [data-do="trace"]').first().click()
+  await page.getByText(/Near the input limit/).waitFor()
+  await summary.click()
+  const budget = await history.innerText()
+  assert.match(budget, /Older items omitted\s+1/)
+  assert.match(budget, /Provider-reported input · last attempt\s+12/)
+  assert.match(budget, /saved the omitted items locally/)
+  assert.doesNotMatch(budget, /OLD-DATA/)
+  assert.ok(fs.existsSync(join(dir, 'fold-archive')))
+  await screenshotHistory('input-budget')
+  for (const width of [320, 375, 1440]) {
+    await page.setViewportSize({ width, height: width < 768 ? 812 : 960 })
+    await sizeCheck()
+    assert.ok(await drawer.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+  }
+  await page.keyboard.press('Escape')
+  await page.click('[data-do="hold"]')
+  await post([{ role: 'user', content: 'PROTECTED-'.repeat(2000) }], 413)
+  assert.equal(calls, 8)
+  const frozenLog = await downloadLogs()
+  assert.equal(frozenLog.frozen, true)
+  assert.equal(frozenLog.requestCount, 7)
+  assert.equal(frozenLog.requests[0].history.budget.evictedItems, 1)
+  assert.equal(frozenLog.requests[0].history.budget.archiveSaved, true)
+  assert.equal(frozenLog.requests[0].reportedInputTokens, 12)
+  const retry = frozenLog.requests.find(row => row.tries === 2)
+  assert.deepEqual(
+    retry.timeline.filter(n => n.event.startsWith('Attempt')).map(n => n.providerStatus),
+    [503, 200]
+  )
+  assert.equal(retry.timeline.find(n => n.event === 'Retry').cause, 'upstream_5xx')
+  await page.click('[data-do="hold"]')
+  await page.waitForSelector('#recent [data-row]:nth-child(8)')
+  await page.locator('#recent [data-row]').first().locator('.failed').waitFor()
+  const all = await downloadLogs()
+  assert.equal(all.frozen, false)
+  assert.equal(all.requestCount, 8)
+  assert.equal(all.requests[0].httpStatus, 413)
+  assert.equal(all.requests[0].tries, 0)
+  assert.equal(all.requests[0].history.budget.blocked, true)
+  assert.equal(calls, 8)
+  if (process.env.GATEWAY_SCREENSHOTS) await page.locator('#toast').waitFor({ state: 'hidden' })
+  await screenshot('activity-download')
+  await page.locator('#recent [data-do="trace"]').first().click()
+  assert.match(await page.locator('#panel .notice.error').innerText(), /HTTP 413.*Nothing was sent/)
+  await page.keyboard.press('Escape')
+  await page.click('nav a[href="#profiles"]')
+  await page.click('[data-do="edit-profile"]')
+  assert.equal(await cap.inputValue(), limit)
+  await cap.fill('')
+  await page.click('#profile-form button')
+  await page.click('#accept')
+  await drawer.waitFor({ state: 'hidden' })
+  assert.equal(registry.view().profiles[0].maxInputTokens, null)
+
   await page.click('nav a[href="#providers"]')
   await page.click('[data-do="edit-provider"]')
   assert.equal(await page.inputValue('[name="apiKey"]'), '')
@@ -297,6 +507,8 @@ try {
   await page.click('nav a[href="#activity"]')
   await page.waitForSelector('[data-do="trace"]')
   await sizeCheck()
+  assert.ok(await downloadButton.isVisible())
+  await downloadLogs()
   await screenshot('mobile-activity')
   await page.click('[data-do="trace"]')
   await page.waitForSelector('.timeline')
@@ -311,6 +523,9 @@ try {
     await sizeCheck()
   }
   assert.deepEqual(errors, [])
+  console.log(
+    'Verified JSON downloads for filtered, active, frozen, resumed, retried and locally blocked calls on desktop and mobile.'
+  )
   console.log('Browser smoke test passed.')
 } finally {
   await browser?.close()

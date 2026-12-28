@@ -15,11 +15,11 @@ function git(...args) {
   }
 }
 const files = git('ls-files', '-z').split('\0').filter(Boolean)
-const privatePath = /(^|\/)(node_modules\/|\.env(?:\.|$)|\.(?:unified|turnsafe)-gateway\/|(?:data|state)\/|(?:config|sessions|usage|session-state)\.json$|gateway\.lock$|.+\.(?:pem|key|p12|log|jsonl|sqlite\w*|db|ugbackup|zip)$)/i
+const privatePath = /(^|\/)(node_modules\/|\.env(?:\.|$)|\.(?:unified|turnsafe)-gateway\/|(?:data|state|fold-archive)\/|(?:config|sessions|usage|session-state)\.json$|gateway\.lock$|.+\.(?:pem|key|p12|log|jsonl|sqlite\w*|db|ugbackup|zip)$)/i
 const credential = /(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|#unlock=[a-f0-9]{48})/
 const userPath = /(?:\/(?:home|Users)\/[\w.-]+\/|[A-Za-z]:\\Users\\)/
 for (const path of files) {
-  if (privatePath.test(path)) {
+  if (privatePath.test(path) || /(^|\/)turnsafe-activity-.*\.json$/i.test(path)) {
     console.error('Private or generated file tracked:', path)
     process.exitCode = 1
   } else if (!/\.(?:woff2|png)$/.test(path)) {

@@ -1,3 +1,4 @@
+import { activityReport } from './activity-log.js'
 import {
   $,
   esc,
@@ -7,6 +8,7 @@ import {
   empty,
   providerForm,
   profileForm,
+  foldHelp,
   reasoningHelp,
   keyForm,
   activityRows,
@@ -46,6 +48,7 @@ let config,
   busy = false,
   loading = false
 let view = 'overview',
+  visibleActivity = [],
   traceId,
   lastTrace = '',
   lastRender = '',
@@ -122,6 +125,7 @@ function lock(reason = '') {
   if (confirmation.open) confirmation.close('cancel')
   menu(false)
   config = data = frozen = null
+  visibleActivity = []
   lastRender = ''
   requestedRevision = -1
   $('content').replaceChildren()
@@ -208,7 +212,7 @@ function matches(row) {
         .join(' ')
         .toLowerCase()
         .includes(q)) &&
-    (!minutes || row.time >= Date.now() - minutes * 60000) &&
+    (!minutes || row.time >= (frozen?.now ?? Date.now()) - minutes * 60000) &&
     [
       ['provider-filter', 'providerId'],
       ['profile-filter', 'profileId'],
@@ -221,6 +225,11 @@ function drawRows() {
   if (!$('recent')) return
   const rows = allRows(frozen || data)
   const shown = view === 'overview' ? rows.slice(0, 6) : rows.filter(matches)
+  if (view === 'activity') {
+    visibleActivity = shown
+    $('page-actions').querySelector('[data-do="download-logs"]').disabled = !shown.length
+    $('log-count').textContent = shown.length + (shown.length === 1 ? ' request' : ' requests') + ' shown'
+  }
   const markup = activityRows(shown)
   if (markup !== lastRender) {
     lastRender = markup
@@ -278,6 +287,8 @@ function drawMetrics() {
 }
 function render() {
   if (!config) return
+  if (config.gatewayVersion && $('gateway-version'))
+    $('gateway-version').textContent = 'v' + config.gatewayVersion
   view = Object.hasOwn(pages, location.hash.slice(1)) ? location.hash.slice(1) : 'overview'
   document.title = pages[view] + ' · TurnSafe Gateway'
   $('page-title').textContent = pages[view]
@@ -288,6 +299,7 @@ function render() {
   })
   lastRender = ''
   frozen = null
+  visibleActivity = []
   const content = {
     overview: () => overview(config),
     activity: () => filters(config),
@@ -426,14 +438,18 @@ function formStatus(form, text, error = false) {
   message(form.querySelector('[data-result]'), text, error)
 }
 function updateHistory(form) {
-  form.querySelector('[data-history]').hidden = form.elements.mode.value === 'relaydesk'
+  const relay = form.elements.mode.value === 'relaydesk'
+  form.querySelector('[data-history]').hidden = relay
+  if (form.elements.maxInputTokens) form.elements.maxInputTokens.disabled = relay
+  const style = form.elements.foldStyle.value
+  $('fold-help').textContent = foldHelp[style]
   const settings = form.querySelector('[data-responses-settings]')
   if (!settings) return
   const provider = byId(config.providers, form.elements.providerId.value)
   settings.hidden = !provider?.endpoints.includes('responses')
-  settings.querySelector('[data-reasoning-policy]').hidden = form.elements.foldStyle.value === 'compact'
+  settings.querySelector('[data-reasoning-policy]').hidden = style !== 'lossless'
   $('reasoning-help').textContent = reasoningHelp[form.elements.reasoningPolicy.value]
-  form.elements.compactThreshold.disabled = settings.hidden || form.elements.mode.value === 'relaydesk'
+  form.elements.compactThreshold.disabled = settings.hidden || relay
 }
 function connectKey(id) {
   show('Client setup', guide(config, id))
@@ -477,9 +493,15 @@ async function saveProvider(form) {
 async function saveProfile(form) {
   const f = new FormData(form)
   const fields = { ...Object.fromEntries(f), id: form.dataset.id || undefined }
+  if (config.standaloneFoldingSupported) {
+    fields.standaloneFolding = fields.foldStyle === 'standalone'
+    if (fields.standaloneFolding) fields.foldStyle = 'lossless'
+  }
   for (const key of ['maxAttempts', 'timeoutSec', 'keepTurns', 'concurrency', 'outputReserve'])
     fields[key] = Number(fields[key])
   fields.dailyUsd = Number(fields.dailyUsd)
+  if (fields.maxInputTokens != null)
+    fields.maxInputTokens = fields.maxInputTokens === '' ? null : Number(fields.maxInputTokens)
   if (fields.compactThreshold != null) fields.compactThreshold = Number(fields.compactThreshold)
   if (fields.compactThreshold > 0 && fields.compactThreshold < 1000) {
     form.querySelector('.native-settings').open = true
@@ -498,7 +520,10 @@ async function saveProfile(form) {
       modes[fields.mode] +
       '. Affected keys — ' +
       names(affected(p.id)) +
-      '. The next request can include conversation history.'
+      '. The next request can include conversation history.' +
+      (fields.mode !== 'relaydesk' && fields.standaloneFolding && !p.standaloneFolding
+        ? ' Standalone TurnSafe quotes older summaries and omits older encrypted items from the request.'
+        : '')
     if (!(await ask('Update ' + p.name + '?', info, 'Save profile'))) return
   }
   await mutate('profile', fields, 'Profile saved', Number(form.dataset.rev))
@@ -619,6 +644,29 @@ async function changeKey(action, id) {
   const result = await mutate(action, { id }, action === 'rotate' ? 'New key generated' : 'Key revoked')
   if (result.keyId) connectKey(id)
 }
+function downloadLogs() {
+  if (!visibleActivity.length) return toast('No matching requests to download.')
+  const report = activityReport(visibleActivity, {
+    gatewayVersion: config.gatewayVersion,
+    snapshotAt: (frozen || data).now,
+    frozen: !!frozen,
+    exportedAt: Date.now(),
+  })
+  const link = document.createElement('a')
+  link.download = 'turnsafe-activity-' + report.exportedAt.replace(/[:.]/g, '-') + '.json'
+  link.href = URL.createObjectURL(
+    new Blob([JSON.stringify(report, null, 2) + '\n'], { type: 'application/json' })
+  )
+  document.body.append(link)
+  try {
+    link.click()
+  } finally {
+    link.remove()
+    // Give the browser time to start reading the file before releasing it.
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+  }
+}
+
 async function action(button) {
   const { do: op, id } = button.dataset
   const p = byId(config.providers, id)
@@ -640,6 +688,7 @@ async function action(button) {
     return
   }
   if (op === 'copy-base') return copy(config.endpoint)
+  if (op === 'download-logs') return downloadLogs()
   if (op === 'trace') {
     const row = byId(allRows(frozen || data), id)
     if (!row) throw Error('This request has left the recent activity window.')
@@ -692,7 +741,10 @@ async function action(button) {
         $('provider-form').elements.name.focus()
         return
       }
-      return show('Add provider', providerForm(config.revision, null, false, config.reasoningControls))
+      return show(
+        'Add provider',
+        providerForm(config.revision, null, false, config.reasoningControls, config.tokenBudgetSupported)
+      )
     }
     case 'edit-provider':
       return show('Edit provider', providerForm(config.revision, p, false, config.reasoningControls))
@@ -824,7 +876,7 @@ document.addEventListener('click', e => {
   perform(() => action(button), button)
 })
 document.addEventListener('input', e => {
-  if (e.target.name === 'compactThreshold' && e.target.form?.id === 'profile-form')
+  if (e.target.form?.id === 'profile-form' && ['compactThreshold', 'maxInputTokens'].includes(e.target.name))
     formStatus(e.target.form, '')
   const form = e.target.closest('#provider-form')
   if (form) {

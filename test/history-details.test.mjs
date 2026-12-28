@@ -84,6 +84,42 @@ test('the displayed rolling window uses actual counts and the request’s own ta
   }
 })
 
+test('standalone explains its window with actual counts and labels an over-target window', t => {
+  const { route, store } = setup(t)
+  const render = (input, keepTurns) => {
+    let history
+    store
+      .begin({
+        ...route,
+        profile: { ...route.profile, standaloneFolding: true, keepTurns },
+        body: { input },
+        call: {
+          history: h => {
+            history = h
+          },
+        },
+      })
+      .finish(true)
+    return trace({ ...request, history })
+  }
+  const items = [
+    ...replies(9),
+    { type: 'mcp_list_tools', tools: [] },
+    { type: 'reasoning', encrypted_content: 'private' },
+    ...replies(4),
+  ]
+  const html = render(items, 6)
+  assert.match(html, /4 turns \+ 1 reasoning item \+ 1 MCP tool list/)
+  assert.match(html, /6 of 6/)
+  assert.doesNotMatch(html, /private|Equivalent in windows|Linked tool calls/)
+  const small = render([...replies(8), { type: 'reasoning', summary: 'summary' }], 4)
+  assert.match(small, /5 \(target 4\)/)
+  assert.match(small, /at least four/)
+  const fresh = render(['hello'], 80)
+  assert.match(fresh, /No folding needed/)
+  assert.doesNotMatch(fresh, /Recent window used|Structured items in this request/)
+})
+
 test('incremental history never implies a fresh session or a known total', () => {
   const html = trace({ ...request, history: { ...review(0), incremental: true, reason: 'incremental' } })
   assert.match(html, /Partial history/)

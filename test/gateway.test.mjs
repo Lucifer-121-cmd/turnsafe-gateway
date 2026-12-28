@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib'
 import { setTimeout as wait } from 'node:timers/promises'
 import { installMemoryTransport } from './memory.mjs'
 import { openRegistry } from '../src/registry.mjs'
@@ -13,7 +14,9 @@ import { historyStore } from '../src/history.mjs'
 import { main } from '../src/cli.mjs'
 import { Readable, Writable } from 'node:stream'
 import { foldExcessModelTurns } from '../src/session-adapter.cjs'
+import { estimateInputTokens } from '../src/input-budget.cjs'
 import { trace } from '../web/ui.js'
+import { activityReport } from '../web/activity-log.js'
 
 installMemoryTransport()
 const host = '127.0.0.1'
@@ -126,6 +129,276 @@ const historyWithReasoning = () => ({
 const removal = { type: 'reasoning', action: 'removed', reason: 'prefix_mismatch', id: 'PRIVATE-ID-old' }
 const compactItem = { type: 'compaction', id: 'PRIVATE-ITEM', encrypted_content: 'PRIVATE-COMPACT' }
 const compactSettings = [{ type: 'compaction', compact_threshold: 120000 }]
+
+const largeResult = 'PRIVATE-RESULT-'.repeat(1000)
+function budgetHistory(field = 'input') {
+  const responses = field === 'input'
+  const fn = { name: 'lookup', arguments: '{"key":"PRIVATE-ARG"}' }
+  const schema = { name: fn.name, parameters: { type: 'object', properties: { key: { type: 'string' } } } }
+  const pair = responses
+    ? [
+        { type: 'function_call', call_id: 'call_1', ...fn },
+        { type: 'function_call_output', call_id: 'call_1', output: largeResult },
+      ]
+    : [
+        { role: 'assistant', tool_calls: [{ id: 'call_1', type: 'function', function: fn }] },
+        { role: 'tool', tool_call_id: 'call_1', content: largeResult },
+      ]
+  return {
+    model: 'fixture',
+    prompt_cache_key: 'PRIVATE-CACHE',
+    ...(responses && { instructions: 'PRIVATE-INSTRUCTIONS' }),
+    tools: [{ type: 'function', ...(responses ? schema : { function: schema }) }],
+    [field]: [
+      { role: 'system', content: 'PRIVATE-SYSTEM' },
+      ...pair,
+      { role: 'developer', content: 'PRIVATE-DEVELOPER' },
+      { role: 'assistant', content: 'PRIVATE-NEWER' },
+      ...exchanges(4),
+      { role: 'user', content: 'PRIVATE-LATEST' },
+    ],
+  }
+}
+
+for (const mode of ['turnsafe', 'combined']) {
+  const stream = mode === 'turnsafe'
+  const field = stream ? 'input' : 'messages'
+  const path = stream ? '/v1/responses' : '/v1/chat/completions'
+  test(mode + ' input budget archives only the oldest linked pair and observes input-only usage', async t => {
+    const payload = stream
+      ? 'data: {"type":"response.completed","response":{"usage":{"input_tokens":317}}}\n\n'
+      : '{"choices":[],"usage":{"prompt_tokens":283}}'
+    const { add, send, portal, hits, dir, root, headers } = await fixture(
+      t,
+      (_, res, n) => {
+        if (mode === 'combined' && n === 1)
+          return res.writeHead(503, json).end('{"error":{"code":"server_error"}}')
+        res.writeHead(200, stream ? sse : json).end(payload)
+      },
+      { logActivity: true, maxInputTokens: '' }
+    )
+    const { token, config } = await add(mode)
+    assert.equal(config.tokenBudgetSupported, true)
+    assert.equal(config.defaultMaxInputTokens, 230000)
+    assert.equal(config.profiles[0].maxInputTokens, null)
+    await portal('profile', { ...config.profiles[0], keepTurns: 4, maxInputTokens: 2000 })
+    const body = { ...budgetHistory(field), stream }
+    const result = await send(token, body, path)
+    assert.equal(result.status, 200)
+    assert.equal(result.text, payload)
+    assert.equal(hits.length, mode === 'combined' ? 2 : 1)
+    for (const hit of hits) assert.deepEqual(hit.body, hits[0].body)
+    const sent = JSON.parse(hits[0].body)
+    const folded = foldExcessModelTurns(body, 4).body
+    const marker = sent[field][1]
+    assert.equal(marker.role, 'user')
+    assert.match(JSON.stringify(marker.content), /archived 2\b/i)
+    assert.deepEqual(sent, { ...body, [field]: [body[field][0], marker, ...folded[field].slice(3)] })
+    assert.doesNotMatch(hits[0].body.toString(), /PRIVATE-ARG|PRIVATE-RESULT/)
+    assert.match(hits[0].body.toString(), /PRIVATE-NEWER/)
+
+    const archive = join(dir, 'fold-archive')
+    const owners = fs.readdirSync(archive)
+    assert.equal(owners.length, 1)
+    assert.match(owners[0], /^[a-f0-9]{64}$/)
+    const chunks = join(archive, owners[0], 'chunks')
+    const records = fs.readdirSync(chunks).flatMap(file => JSON.parse(fs.readFileSync(join(chunks, file))))
+    assert.deepEqual(
+      records,
+      [1, 2].map(index => ({ index, item: folded[field][index] }))
+    )
+    assert.match(JSON.stringify(records[0]), /PRIVATE-ARG/)
+    assert.ok(JSON.stringify(records[1]).includes(largeResult))
+
+    const stats = JSON.parse((await send(token, undefined, '/stats')).text)
+    assert.equal(stats.config.maxInputTokens, 2000)
+    const metrics = await portal('metrics')
+    const row = metrics.activity[0]
+    const budget = row.history.budget
+    assert.equal(budget.originalInputTokens, estimateInputTokens(folded))
+    assert.equal(budget.estimatedInputTokens, estimateInputTokens(sent))
+    assert.ok(budget.estimatedInputTokens <= budget.maxInputTokens)
+    assert.equal(budget.maxInputTokens, 2000)
+    assert.equal(budget.evictedItems, 2)
+    assert.equal(budget.blocked, false)
+    assert.equal(budget.archiveSaved, true)
+    assert.equal(budget.archiveFailed, false)
+    assert.equal(row.reportedInputTokens, stream ? 317 : 283)
+    assert.notEqual(row.usage.source, 'provider', 'partial counts cannot confirm billed usage')
+    const log = await fetch(root + '/portal/activity.log', { headers }).then(r => r.text())
+    const diagnostics = JSON.stringify({ metrics, stats }) + log
+    assert.doesNotMatch(diagnostics, /PRIVATE-|private-fixture|fold-archive/)
+    assert.ok(!diagnostics.includes(token))
+  })
+
+  test(mode + ' input budget refuses oversized protected data and failed archives locally', async t => {
+    const { add, send, portal, hits, dir } = await fixture(t, null, { maxInputTokens: 2000 })
+    const { token, config } = await add(mode)
+    await portal('profile', { ...config.profiles[0], keepTurns: 4 })
+    for (const target of ['native', 'latest', 'schema']) {
+      const body = budgetHistory(field)
+      if (target === 'schema') {
+        const tool = body.tools[0]
+        const schema = tool.function ?? tool
+        schema.parameters.properties.key.description = largeResult
+      } else body[field].at(target === 'native' ? -2 : -1).content = largeResult
+      const result = await send(token, body, path)
+      assert.equal(result.status, 413, target)
+      assert.equal(JSON.parse(result.text).error.code, 'input_token_limit_exceeded')
+      assert.doesNotMatch(result.text, /PRIVATE-/)
+      const row = (await portal('metrics')).activity[0]
+      assert.equal(row.history.budget.blocked, true)
+      assert.ok(row.history.budget.estimatedInputTokens > 2000)
+      assert.equal(row.tries, 0)
+    }
+    fs.writeFileSync(join(dir, 'fold-archive'), 'not a directory')
+    const failure = await send(token, budgetHistory(field), path)
+    assert.equal(failure.status, 507)
+    assert.equal(JSON.parse(failure.text).error.code, 'fold_archive_unavailable')
+    assert.doesNotMatch(failure.text, /PRIVATE-|gateway-check-/)
+    assert.equal(hits.length, 0)
+    const metrics = await portal('metrics')
+    assert.equal(metrics.totals.attempts, 0)
+    assert.equal(metrics.totals.retries, 0)
+    assert.equal(metrics.activity[0].history.budget.archiveSaved, false)
+    assert.equal(metrics.activity[0].history.budget.archiveFailed, true)
+    assert.doesNotMatch(JSON.stringify(metrics), /PRIVATE-|gateway-check-/)
+  })
+}
+
+test('input budget inherits the gateway limit, flags a close fit and leaves RelayDesk byte-exact', async t => {
+  const body = { model: 'fixture', input: 'PRIVATE-QUESTION' }
+  const limit = estimateInputTokens(body)
+  const { add, send, portal, hits } = await fixture(t, null, { maxInputTokens: limit })
+  const { token, config } = await add('combined')
+  const profile = config.profiles[0]
+  const stats = async () => JSON.parse((await send(token, undefined, '/stats')).text)
+  assert.equal(config.defaultMaxInputTokens, limit)
+  assert.equal((await stats()).config.maxInputTokens, limit)
+  assert.equal((await send(token, body)).status, 200)
+  const row = (await portal('metrics')).activity[0]
+  assert.equal(row.history.budget.nearLimit, true)
+  assert.equal(row.history.budget.estimatedInputTokens, limit)
+  assert.ok(
+    row.timeline.some(entry => entry.maxInputTokens === limit && entry.estimatedInputTokens === limit)
+  )
+  assert.equal(row.reportedInputTokens, undefined)
+  const padded = JSON.stringify(body) + ' '.repeat(5000)
+  assert.equal((await send(token, padded)).status, 413, 'preserved formatting counts toward the limit')
+  await portal('profile', { ...profile, maxInputTokens: limit - 1 })
+  assert.equal((await stats()).config.maxInputTokens, limit - 1)
+  assert.equal((await send(token, body)).status, 413)
+  await portal('profile', { ...profile, maxInputTokens: null })
+  assert.equal((await stats()).config.maxInputTokens, limit)
+  assert.equal((await send(token, body)).status, 200)
+  await portal('profile', { ...profile, mode: 'relaydesk', maxInputTokens: 1 })
+  const raw = JSON.stringify(budgetHistory(), null, 2)
+  assert.equal((await send(token, raw)).status, 200)
+  assert.equal(hits.length, 3)
+  assert.equal(hits.at(-1).body.toString(), raw)
+  assert.equal((await portal('metrics')).activity[0].history, undefined)
+})
+
+test('input budget keeps each reported count with its attempt, including error streams', async t => {
+  const error =
+    'data: {"error":{"code":"session_turn_limit_exceeded"}}\n\ndata: {"usage":{"prompt_tokens":55}}\n\n'
+  const { add, send, portal, hits } = await fixture(t, (_, res, n) => {
+    if (n === 1) return res.writeHead(503, json).end('{"usage":{"input_tokens":21}}')
+    if (n === 2) return res.writeHead(200, json).end('{"status":"completed"}')
+    return res.writeHead(429, sse).end(error)
+  })
+  const { token } = await add('combined')
+  const body = { model: 'fixture', input: 'usage check' }
+  assert.equal((await send(token, body)).status, 200)
+  const row = (await portal('metrics')).activity[0]
+  assert.equal(row.reportedInputTokens, undefined)
+  const attempts = row.timeline.filter(event => event.event.startsWith('Attempt '))
+  assert.deepEqual(
+    attempts.map(event => event.reportedInputTokens),
+    [21, undefined]
+  )
+  assert.ok(attempts.every(event => event.estimatedInputTokens === estimateInputTokens(body)))
+  const timeline = trace(row)
+  const tokens = estimateInputTokens(body).toLocaleString()
+  assert.ok(timeline.includes('Attempt 1 · ' + tokens + ' estimated input tokens · 21 reported'))
+  assert.ok(timeline.includes('Attempt 2 · ' + tokens + ' estimated input tokens</p>'))
+  const response = await send(token, body)
+  assert.equal(response.status, 429)
+  assert.equal(response.text, error)
+  assert.equal(hits.length, 3)
+  const metrics = await portal('metrics')
+  assert.equal(metrics.activity[0].reportedInputTokens, 55)
+  const report = activityReport(metrics.activity, {
+    snapshotAt: metrics.now,
+    exportedAt: Date.now(),
+    frozen: false,
+    gatewayVersion: 'test',
+  })
+  const [refusal, retried] = report.requests
+  assert.equal(refusal.providerCode, 'session_turn_limit_exceeded')
+  assert.equal(refusal.timeline.find(note => note.event === 'Attempt 1').reportedInputTokens, 55)
+  const sent = retried.timeline.filter(note => note.event.startsWith('Attempt '))
+  assert.deepEqual(
+    sent.map(note => note.providerStatus),
+    [503, 200]
+  )
+  assert.deepEqual(
+    sent.map(note => note.reportedInputTokens),
+    [21, undefined]
+  )
+  assert.equal(retried.timeline.find(note => note.event === 'Retry').cause, 'upstream_5xx')
+  assert.doesNotMatch(JSON.stringify(report), /usage check|fixture|North|text\/event-stream/)
+})
+
+test('input budget gates dedicated compaction without rewriting the provider window', async t => {
+  const path = '/v1/responses/compact'
+  const { add, send, portal, hits, dir } = await fixture(t, null, { maxInputTokens: 2000 })
+  const { token, config } = await add('combined', { nativeCompact: true })
+  await portal('profile', { ...config.profiles[0], keepTurns: 4, compactThreshold: 10000 })
+  const result = await send(token, budgetHistory(), path)
+  assert.equal(result.status, 413)
+  assert.equal(JSON.parse(result.text).error.code, 'input_token_limit_exceeded')
+  assert.equal(hits.length, 0)
+  const raw = JSON.stringify({ model: 'fixture', input: exchanges(6) }, null, 2)
+  assert.equal((await send(token, raw, path)).status, 200)
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].body.toString(), raw)
+  assert.equal(fs.existsSync(join(dir, 'fold-archive')), false)
+  const metrics = await portal('metrics')
+  assert.equal(metrics.totals.folds, 0)
+  assert.equal(metrics.sessions.length, 0)
+})
+
+test('input budget remaps encrypted rejection indices and checks the corrected request', async t => {
+  const { add, send, hits, portal } = await fixture(t, (_, res, n) => {
+    if (n === 1)
+      return res
+        .writeHead(400, json)
+        .end('{"error":{"code":"invalid_encrypted_content","param":"input[4].encrypted_content"}}')
+    if (n === 2) return res.writeHead(503, json).end('{"error":{"code":"server_error"}}')
+    res.writeHead(200, json).end('{"status":"completed"}')
+  })
+  const { token, config } = await add('combined')
+  await portal('profile', { ...config.profiles[0], keepTurns: 4, maxInputTokens: 3000 })
+  const body = budgetHistory()
+  // Replacing the pair with one marker moves original index 5 to provider index 4.
+  body.input.splice(4, 0, reasonItem('keep'), reasonItem('reject'))
+  assert.equal((await send(token, body)).status, 200)
+  assert.equal(hits.length, 3)
+  const [first, corrected] = hits.map(hit => JSON.parse(hit.body))
+  assert.deepEqual(first.input.slice(3, 5), body.input.slice(4, 6))
+  assert.deepEqual(corrected.input[3], body.input[4])
+  assert.match(JSON.stringify(corrected.input[4]), /PRIVATE-SUMMARY-reject/)
+  assert.doesNotMatch(JSON.stringify(corrected), /PRIVATE-OPAQUE-reject|PRIVATE-RESULT/)
+  assert.deepEqual(corrected.input.slice(5), first.input.slice(5))
+  assert.deepEqual(hits[1].body, hits[2].body)
+  for (const attempt of [first, corrected]) assert.ok(estimateInputTokens(attempt) <= 3000)
+  const { history } = (await portal('metrics')).activity[0]
+  assert.deepEqual(history.reasoning.fallbacks, ['reasoning-item'])
+  assert.equal(history.budget.estimatedInputTokens, estimateInputTokens(corrected))
+  assert.equal(history.budget.evictedItems, 2)
+  assert.equal(history.budget.archiveSaved, true)
+})
 
 for (const stream of [false, true]) {
   test(
@@ -986,7 +1259,8 @@ test('compact context correction and temporary failure share one finite attempt 
   })
   const a = await add('combined')
   await portal('profile', { ...a.config.profiles[0], foldStyle: 'compact' })
-  const input = exchanges(72).map(row => ({ ...row, content: row.content + 'abc'.repeat(1000) }))
+  // The first request must fit the input limit, but its folded prefix must exceed 65,536 characters.
+  const input = exchanges(72).map(row => ({ ...row, content: row.content + 'abc'.repeat(400) }))
   const r = await send(a.token, { input })
   assert.equal(r.status, 503)
   assert.equal(hits.length, 3)
@@ -1195,6 +1469,224 @@ test('Combined stays within 80 native turns across a 100-turn limit and two pre-
   assert.equal(summary.sessions[0].errors, 0)
 })
 
+const resumedHistory = () => ({
+  model: 'fixture',
+  session_id: 'private-session',
+  prompt_cache_key: 'private-cache',
+  include: ['reasoning.encrypted_content'],
+  store: false,
+  input: exchanges(120).flatMap((item, i) => (item.role === 'assistant' ? [reasonItem(i), item] : [item])),
+})
+
+for (const mode of ['turnsafe', 'combined']) {
+  test(mode + ' prepares standalone history once and preserves client settings', async t => {
+    const { add, send, portal, hits } = await fixture(t, (_, res, n) => {
+      if (mode === 'combined' && n === 1)
+        return res.writeHead(503, json).end('{"error":{"code":"server_error"}}')
+      res.writeHead(200, json).end('{"status":"completed"}')
+    })
+    const { token, config } = await add(mode)
+    assert.equal(config.standaloneFoldingSupported, true)
+    assert.equal(config.profiles[0].standaloneFolding, false)
+    await portal('profile', { ...config.profiles[0], standaloneFolding: true, reasoningPolicy: 'stable' })
+    const body = resumedHistory()
+    const r = await send(token, body, '/v1/responses', { 'x-session-id': 'same-session' })
+    assert.equal(r.status, 200)
+    assert.equal(hits.length, mode === 'combined' ? 2 : 1)
+    for (const hit of hits) {
+      assert.deepEqual(hit.body, hits[0].body)
+      assert.equal(hit.headers['x-session-id'], 'same-session')
+    }
+    const prepared = JSON.parse(hits[0].body)
+    assert.deepEqual({ ...prepared, input: body.input }, body)
+    assert.deepEqual(prepared.input.slice(-120), body.input.slice(-120))
+    const prefix = JSON.stringify(prepared.input.slice(0, -120))
+    assert.match(prefix, /PRIVATE-SUMMARY-/)
+    assert.doesNotMatch(prefix, /PRIVATE-OPAQUE-/)
+    const stats = JSON.parse((await send(token, undefined, '/stats')).text)
+    assert.equal(stats.config.foldStyle, 'standalone')
+    assert.equal(stats.config.reasoningPolicy, 'summaries')
+    assert.equal(stats.totals.folds, 1)
+    const row = (await portal('metrics')).activity[0]
+    const h = row.history
+    assert.deepEqual([h.original, h.forwarded, h.folded], [120, 40, 160])
+    assert.deepEqual(h.structured, { replies: 40, toolCalls: 0, toolResults: 0, reasoning: 40, toolLists: 0 })
+    assert.equal(h.reason, 'standalone')
+    assert.equal(h.standaloneFolding, true)
+    assert.equal(h.reasoning.policy, 'summaries')
+    assert.deepEqual([h.reasoning.received, h.reasoning.kept, h.reasoning.olderKept], [120, 40, 0])
+    assert.match(trace(row), /Standalone TurnSafe/)
+    assert.match(trace(row), /120 → 40 turns/)
+    assert.match(trace(row), /80 of 80/)
+    assert.doesNotMatch(trace(row) + JSON.stringify(stats), /PRIVATE-|private-session|private-cache/)
+  })
+}
+
+test('standalone leaves incremental requests, compaction triggers and RelayDesk byte-exact', async t => {
+  const { add, send, portal, hits } = await fixture(t)
+  const { token, config } = await add('combined')
+  const profile = { ...config.profiles[0], standaloneFolding: true, compactThreshold: 10000 }
+  await portal('profile', profile)
+  const body = resumedHistory()
+  for (const extra of [
+    { previous_response_id: 'previous' },
+    { conversation: { id: 'conversation' } },
+    { input: [...body.input, { type: 'compaction_trigger' }] },
+  ]) {
+    const raw = JSON.stringify({ ...body, ...extra }, null, 2)
+    assert.equal((await send(token, raw)).status, 200)
+    assert.equal(hits.at(-1).body.toString(), raw)
+    const row = (await portal('metrics')).activity[0]
+    assert.equal(row.history.standaloneFolding, false)
+    assert.equal(row.history.reasoning.policy, 'unchanged')
+    assert.doesNotMatch(trace(row), /Standalone TurnSafe|Recent window used/)
+  }
+  await portal('profile', { ...profile, mode: 'relaydesk' })
+  const raw = JSON.stringify(body, null, 2)
+  assert.equal((await send(token, raw)).status, 200)
+  assert.equal(hits.at(-1).body.toString(), raw)
+  assert.equal((await portal('metrics')).activity[0].history, undefined)
+  assert.equal(JSON.parse((await send(token, undefined, '/stats')).text).config.foldStyle, 'unchanged')
+  assert.equal(hits.length, 4)
+})
+
+for (const status of [400, 429, 200]) {
+  const stream = status === 200
+  test(
+    'standalone shows the provider count separately and never retries a hard limit · ' + status,
+    async t => {
+      const error = {
+        code: 'session_turn_limit_exceeded',
+        message: stream
+          ? '已回复 105 轮。PRIVATE-ERROR'
+          : 'This session has reached 105 model turns. PRIVATE-ERROR',
+      }
+      const payload = stream
+        ? 'data: ' + JSON.stringify({ type: 'response.failed', response: { error } }) + '\n\n'
+        : JSON.stringify({ error })
+      const { add, send, portal, hits, root, headers } = await fixture(
+        t,
+        (_, res) => res.writeHead(status, stream ? sse : json).end(payload),
+        { logActivity: true }
+      )
+      const { token, config } = await add('combined')
+      await portal('profile', { ...config.profiles[0], standaloneFolding: true })
+      const result = await send(token, { ...resumedHistory(), stream })
+      assert.equal(result.status, status)
+      assert.equal(result.text, payload)
+      assert.equal(hits.length, 1)
+      const metrics = await portal('metrics')
+      const row = metrics.activity[0]
+      assert.equal(metrics.totals[stream ? 'interrupted' : 'failed'], 1)
+      assert.equal(metrics.totals.delivered, 0)
+      assert.equal(metrics.totals.retries, 0)
+      assert.equal(metrics.totals.corrections, 0)
+      assert.equal(row.reportedTurns, 105)
+      assert.equal(row.providerCode, error.code)
+      assert.equal(row.history.forwarded, 40)
+      assert.match(trace(row), /reported 105 turns/)
+      assert.match(trace(row), /120 to 40 turns/)
+      const exported = await fetch(root + '/portal/activity.log', { headers }).then(r => r.text())
+      assert.doesNotMatch(
+        exported + trace(row) + JSON.stringify(metrics),
+        /PRIVATE-|private-cache|private-session/
+      )
+    }
+  )
+}
+
+test('hard session codes take priority over transient and history errors in JSON and event envelopes', async t => {
+  const code = 'session_turn_limit_exceeded'
+  const message = '已回复 105 轮。 This conversation has reached 105 model turns. PRIVATE-ERROR'
+  const error = { code, message }
+  const mixed = { ...error, type: 'context_length_exceeded' }
+  const event = value => 'data: ' + JSON.stringify(value) + '\r\n\r\n'
+  let reply
+  const { add, send, portal, hits } = await fixture(t, (_, res) => reply(res))
+  const { token } = await add('combined')
+  const cases = [
+    [200, json, JSON.stringify({ type: 'error', ...error })],
+    [400, json, JSON.stringify({ error: mixed })],
+    [429, json, JSON.stringify({ error: { code: 'upstream_error', type: code, message } })],
+    [429, { ...json, 'content-encoding': 'identity' }, JSON.stringify({ error })],
+    [200, sse, event(error)],
+    [200, sse, event({ type: 'error', error: mixed })],
+    [429, sse, ': pending\r\n\r\n' + event({ type: 'response.failed', response: { error } })],
+    [200, sse, event({ type: 'response.output_text.delta', delta: 'ok' }) + event({ type: 'error', error })],
+  ]
+  for (const [status, headers, payload] of cases) {
+    const count = hits.length
+    reply = res => res.writeHead(status, headers).end(payload)
+    const result = await send(token, { ...historyWithReasoning(), stream: headers === sse })
+    assert.equal(result.status, status)
+    assert.equal(result.text, payload)
+    assert.equal(hits.length, count + 1)
+    const row = (await portal('metrics')).activity[0]
+    assert.equal(row.reportedTurns, 105)
+    assert.equal(row.providerCode, code)
+    assert.notEqual(row.outcome, 'delivered')
+    assert.doesNotMatch(JSON.stringify(row), /PRIVATE-/)
+  }
+})
+
+test('compressed session errors keep their original status and wire bytes without a retry', async t => {
+  const error = { code: 'session_turn_limit_exceeded', message: 'Session reached 105 model turns.' }
+  const body = JSON.stringify({ error })
+  let reply
+  const { add, hits, portal, root } = await fixture(t, (_, res) => reply(res))
+  const { token } = await add('combined')
+  for (const [encoding, encode] of [
+    ['gzip', gzipSync],
+    ['deflate', deflateSync],
+    ['br', brotliCompressSync],
+  ]) {
+    const bytes = encode(body)
+    const count = hits.length
+    reply = res => res.writeHead(429, { ...json, 'content-encoding': encoding }).end(bytes)
+    // Use raw HTTP here so the client doesn't transparently decompress the response.
+    const req = http.request(root + '/v1/responses', {
+      method: 'POST',
+      headers: { ...json, authorization: 'Bearer ' + token },
+    })
+    const waiting = once(req, 'response')
+    req.end(JSON.stringify({ input: 'hello' }))
+    const [res] = await waiting
+    const chunks = []
+    for await (const chunk of res) chunks.push(chunk)
+    assert.equal(res.statusCode, 429)
+    assert.equal(res.headers['content-encoding'], encoding)
+    assert.deepEqual(Buffer.concat(chunks), bytes)
+    assert.equal(hits.length, count + 1)
+    const row = (await portal('metrics')).activity[0]
+    assert.equal(row.reportedTurns, 105)
+    assert.equal(row.providerCode, error.code)
+  }
+})
+
+test('oversized errors are forwarded once without guessing a count or retrying by HTTP status', async t => {
+  const message = 'Session reached 105 model turns. ' + 'private'.repeat(160000)
+  const payload = JSON.stringify({ error: { code: 'session_turn_limit_exceeded', message } })
+  const { add, send, hits, portal } = await fixture(t, (_, res) => res.writeHead(429, json).end(payload))
+  const { token } = await add('combined')
+  const result = await send(token, { input: 'hello' })
+  assert.equal(result.status, 429)
+  assert.ok(result.text === payload)
+  assert.equal(hits.length, 1)
+  const row = (await portal('metrics')).activity[0]
+  assert.equal(row.reportedTurns, undefined)
+  assert.doesNotMatch(JSON.stringify(row), /private/)
+})
+
+test('ordinary response prose is never treated as a provider turn count', async t => {
+  const payload = JSON.stringify({ status: 'completed', output_text: 'Session has reached 105 model turns.' })
+  const { add, send, portal } = await fixture(t, (_, res) => res.writeHead(200, json).end(payload))
+  const { token } = await add('combined')
+  assert.equal((await send(token, { input: 'hello' })).text, payload)
+  const row = (await portal('metrics')).activity[0]
+  assert.equal(row.reportedTurns, undefined)
+  assert.doesNotMatch(trace(row), /105 turns|turn limit/)
+})
+
 test('a provider hard turn limit is preserved and never retried, even under a 429', async t => {
   const message = '{"error":{"code":"session_turn_limit_exceeded","message":"100 turns"}}'
   const { add, hits, send, portal } = await fixture(t, (_, res) => res.writeHead(429, json).end(message))
@@ -1208,6 +1700,8 @@ test('a provider hard turn limit is preserved and never retried, even under a 42
   assert.equal(m.totals.rejected, 0)
   assert.equal(m.providerHealth[0].recentFailures, 0)
   assert.equal(m.activity[0].providerCode, 'session_turn_limit_exceeded')
+  assert.equal(m.activity[0].reportedTurns, undefined)
+  assert.match(trace(m.activity[0]), /at its turn limit/)
 })
 
 test('client_not_allowed is visible, never retried and its 403 error bytes are not counted as tokens', async t => {
@@ -1360,6 +1854,7 @@ test('streamed hard refusals survive intact and safe error codes are visible wit
   assert.equal(hits.length, 1)
   const m = await portal('metrics')
   assert.equal(m.activity[0].providerCode, 'session_request_limit_exceeded')
+  assert.match(trace(m.activity[0]), /at its request limit/)
   assert.equal(m.totals.outputTokens, 0)
   assert.equal(m.totals.delivered, 0)
   assert.equal(m.providerHealth[0].recentFailures, 0)

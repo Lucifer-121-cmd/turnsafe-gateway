@@ -24,7 +24,7 @@ const localFetch = globalThis.fetch
 const dir = fs.mkdtempSync(join(tmpdir(), 'gateway-dom-'))
 const registry = openRegistry(dir)
 const admin = 'portal-secret-fixture-'.repeat(2)
-const app = createGateway({ registry, dir, admin, graceMs: 200 })
+const app = createGateway({ registry, dir, admin, graceMs: 200, maxInputTokens: '' })
 const attempts = []
 const upstream = http.createServer(async (req, res) => {
   const parts = []
@@ -224,10 +224,14 @@ try {
   click('[name="mode"][value="turnsafe"]')
   assert.equal(get('[data-history]').hidden, false)
   set('[name="keepTurns"]', '65')
+  set('[name="foldStyle"]', 'standalone')
+  assert.equal(get('[data-reasoning-policy]').hidden, true)
+  assert.match(get('#fold-help').textContent, /Reasoning items/)
   click('#profile-form button')
   await checkDialog()
   await until(() => registry.authenticate(first).profile.mode === 'turnsafe', 'mode change')
   assert.equal(registry.authenticate(first).profile.keepTurns, 65)
+  assert.equal(registry.authenticate(first).profile.standaloneFolding, true)
   console.log('Verified editable provider name, URL and key, profile activation and mode change')
   await localFetch(root + '/v1/responses', {
     method: 'POST',
@@ -258,6 +262,7 @@ try {
   assert.equal(get('.history-details summary strong').textContent, '0 → 0 turns')
   click('.history-details summary')
   assert.match(get('.history-body').textContent, /65 turns/)
+  assert.match(get('.history-body').textContent, /Standalone TurnSafe/)
   assert.match(get('.history-body').textContent, /No folding needed/)
   stream.send()
   assert.equal(get('.history-details').open, true)

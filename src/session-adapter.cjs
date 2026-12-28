@@ -1,6 +1,7 @@
 'use strict'
 
 const crypto = require('node:crypto')
+const { markFolded, foldedGroup } = require('./input-budget.cjs')
 
 const TOOL_OUTPUT_TYPES = new Set([
   'function_call_output',
@@ -36,7 +37,7 @@ const MIN_NATIVE_TURNS = 4
 const ROLE_CONVERSION_MARKER =
   '[[Earlier conversation — preserved verbatim; assistant turns are shown as user messages for provider compatibility]]\n'
 
-const FOLD_STYLES = new Set(['lossless', 'compact'])
+const FOLD_STYLES = new Set(['lossless', 'standalone', 'compact'])
 // These records are part of the Responses protocol. Quoting them as user
 // text would corrupt the provider's state and could expose opaque payloads.
 const STATE_ITEMS = new Set([
@@ -84,19 +85,36 @@ function isProtectedInstruction(item) {
   return !!item && typeof item === 'object' && ['developer', 'system'].includes(item.role)
 }
 
+// Provider extensions such as shell_call and apply_patch_call also use
+// call IDs. Link and count them while retaining their full JSON payloads.
+function isToolCall(item) {
+  return (
+    TOOL_CALL_TYPES.has(item?.type) ||
+    (typeof item?.type === 'string' && item.type.endsWith('_call') && !!(item.call_id || item.id))
+  )
+}
+
 function isModelItem(item) {
   if (!item || typeof item !== 'object') return false
   if (item.role === 'assistant') return true
-  return typeof item.type === 'string' && MODEL_ITEM_TYPES.has(item.type)
+  return isToolCall(item) || item.type === 'reasoning' || item.type === 'mcp_list_tools'
 }
 
-function isToolOutput(item) {
+function hasStandardOutput(item) {
   return (
     !!item &&
     typeof item === 'object' &&
     ((typeof item.type === 'string' && TOOL_OUTPUT_TYPES.has(item.type)) ||
       item.role === 'tool' ||
       item.role === 'function')
+  )
+}
+
+function isToolOutput(item) {
+  return (
+    hasStandardOutput(item) ||
+    (typeof item?.type === 'string' &&
+      (item.type.endsWith('_call_output') || (item.type.endsWith('_output') && !!item.call_id)))
   )
 }
 
@@ -182,6 +200,15 @@ function extractText(item, audit) {
   }
   if (typeof item === 'string') return bounded(item)
   if (!item || typeof item !== 'object') return ''
+  // Treat reasoning as a protocol record even in a compact archive. Only
+  // the supplied summary is suitable for inclusion in a quoted transcript.
+  if (item.type === 'reasoning') {
+    const summary = readableSummary(item)
+    if (summary) return bounded(summary)
+    return item.encrypted_content
+      ? '[encrypted reasoning omitted from older turn]'
+      : '[reasoning omitted from older turn: no readable summary]'
+  }
   const chunks = []
   if (typeof item.content === 'string') chunks.push(item.content)
   else if (Array.isArray(item.content)) chunks.push(textFromParts(item.content))
@@ -296,29 +323,60 @@ function carryParts(parts, responsesInput, out, audit) {
   return out
 }
 
-function toolCallText(call) {
+function toolCallText(call, chat = false) {
   if (!call || typeof call !== 'object') return null
-  const name = safeLabel(call?.function?.name || call?.name, 'tool')
-  const id = call?.call_id || call?.id || ''
-  const rawArgs = call?.function?.arguments ?? call?.arguments
+  const custom = chat && call.type === 'custom' ? call.custom : undefined
+  const name = safeLabel(custom?.name || call.function?.name || call.name, 'tool')
+  const id = chat ? call.id || call.call_id : call.call_id || call.id
+  const rawArgs =
+    typeof custom?.input === 'string' ? custom.input : (call.function?.arguments ?? call.arguments)
   const args = typeof rawArgs === 'string' ? rawArgs : rawArgs != null ? JSON.stringify(rawArgs) : ''
   const idTag = id ? ` (${safeLabel(id, '')})` : ''
   return `[earlier tool call: ${name}${idTag}]${args ? `\n${args}` : ''}`
+}
+
+// Select transcript fields only. Search attributes, interpreter context and
+// approval credentials do not belong in a historical user message.
+function appendToolText(item, push) {
+  const quote = (label, value) => {
+    if (typeof value === 'string' && value) push('[earlier ' + label + ']\n' + value)
+  }
+  if (item.type === 'code_interpreter_call') {
+    quote('interpreter code', item.code)
+    if (Array.isArray(item.outputs)) {
+      for (const result of item.outputs) {
+        if (result?.type === 'logs') quote('interpreter logs', result.logs)
+        else if (['text', 'output_text'].includes(result?.type)) quote('interpreter output', result.text)
+      }
+    }
+  } else if (item.type === 'file_search_call' || item.type === 'web_search_call') {
+    if (Array.isArray(item.queries)) for (const query of item.queries) quote('search query', query)
+    if (Array.isArray(item.results)) {
+      for (const result of item.results) quote('search result', result?.text)
+    }
+  } else if (item.type === 'mcp_approval_response') {
+    if (typeof item.approve === 'boolean')
+      push('[earlier MCP approval] ' + (item.approve ? 'approved' : 'denied'))
+    quote('MCP approval reason', item.reason)
+  } else if (item.type === 'local_shell_call' && item.call_id && item.id && item.id !== item.call_id) {
+    // Shell outputs can reference either identifier.
+    push('[earlier shell item (' + safeLabel(item.id, '') + ')]')
+  }
 }
 
 function readableSummary(item) {
   return Array.isArray(item.summary)
     ? item.summary
         .map(s => (typeof s === 'string' ? s : s?.text))
-        .filter(t => typeof t === 'string' && t.length)
+        .filter(t => typeof t === 'string' && t.trim().length)
         .join('\n')
-    : typeof item.summary === 'string'
+    : typeof item.summary === 'string' && item.summary.trim()
       ? item.summary
       : ''
 }
 
 // Return supported content or null for items with no replayable parts.
-function convertItemToUser(item, responsesInput, audit) {
+function convertItemToUser(item, responsesInput, audit, standalone = false) {
   const out = []
   const push = text => {
     if (text) out.push(textPart(text, responsesInput))
@@ -349,7 +407,7 @@ function convertItemToUser(item, responsesInput, audit) {
     }
     if (Array.isArray(item.tool_calls)) {
       for (const call of item.tool_calls) {
-        const text = toolCallText(call)
+        const text = toolCallText(call, true)
         if (text) push(text)
       }
     }
@@ -388,17 +446,26 @@ function convertItemToUser(item, responsesInput, audit) {
       out.push(textPart(`[earlier reasoning summary]\n${summary}`, responsesInput))
       return { responsesInput, parts: out }
     }
-    if (item.encrypted_content) {
-      if (audit) audit.encryptedWithoutSummary++
-      out.push(textPart('[earlier reasoning omitted from older turn: no readable summary]', responsesInput))
-      return { responsesInput, parts: out }
-    }
-    return null
+    // Never fall through to the generic archive, which can quote raw content.
+    if (audit && item.encrypted_content) audit.encryptedWithoutSummary++
+    if (audit && !item.encrypted_content) audit.fallbackItems++
+    // Keep the legacy marker in Standalone mode so a resumed encrypted
+    // history has the same quoted prefix as the original proxy.
+    push(
+      standalone && item.encrypted_content
+        ? '[earlier reasoning omitted from older turn: encrypted payload cannot be replayed after role conversion]'
+        : '[earlier reasoning omitted from older turn: no readable summary]'
+    )
+    return { responsesInput, parts: out }
   }
 
   // Tool output item (Responses) or role:"tool" message (Chat Completions).
-  if (isToolOutput(item)) {
-    const id = item.call_id || item.tool_call_id || ''
+  if (hasStandardOutput(item)) {
+    const id =
+      item.tool_call_id ||
+      item.call_id ||
+      item.approval_request_id ||
+      (item.type === 'local_shell_call_output' && item.id)
     const nameTag = item.name ? `:${safeLabel(item.name, '')}` : ''
     const header = `[earlier tool output${nameTag}${id ? ` (${safeLabel(id, '')})` : ''}]`
     const raw = item.output !== undefined ? item.output : item.content
@@ -414,7 +481,18 @@ function convertItemToUser(item, responsesInput, audit) {
     if (carried.length && typeof carried[0].text === 'string')
       carried[0].text = `${header}\n${carried[0].text}`
     else carried.unshift(textPart(header, responsesInput))
+    if (item.type === 'mcp_approval_response')
+      appendToolText(item, text => carried.push(textPart(text, responsesInput)))
     return { responsesInput, parts: carried }
+  }
+
+  // Keep tool names as historical data. Schemas describe callable tools and
+  // should not become instructions in an older user message.
+  if (item.type === 'mcp_list_tools' && Array.isArray(item.tools) && item.tools.length) {
+    const names = item.tools.map(tool => safeLabel(tool?.name, 'unnamed tool'))
+    push('[earlier MCP tool list, names only]\n' + names.join(', '))
+    if (audit) audit.fallbackItems++
+    return { responsesInput, parts: out }
   }
 
   // Other model-side items: function_call, custom_tool_call, web_search_call, etc.
@@ -424,6 +502,13 @@ function convertItemToUser(item, responsesInput, audit) {
     else push(`[earlier ${safeLabel(item.type, 'model step')}]`)
     if (item.input !== undefined)
       push(typeof item.input === 'string' ? item.input : JSON.stringify(item.input))
+    appendToolText(item, push)
+    // MCP returns its result on the call itself. Use the same conversion as
+    // a separate output record, without quoting other provider metadata.
+    if (item.type === 'mcp_call' && item.output != null) {
+      const result = { type: 'function_call_output', call_id: item.call_id || item.id, output: item.output }
+      for (const part of convertItemToUser(result, responsesInput, audit).parts) out.push(part)
+    }
     if (item.action !== undefined && item.action !== null) {
       try {
         push(`[earlier ${safeLabel(item.type, 'step')} action]\n${JSON.stringify(item.action)}`)
@@ -500,57 +585,99 @@ function countModelTurns(list) {
   return splitTurns(list).total
 }
 
-// Provider-visible turn cost of a history (see TOOL_CALL_TYPES note above).
+// A local count. A provider may count a different set of items or retain state.
 function providerTurnCount(list) {
-  let count = 0
-  for (const item of list) {
-    if (!item || typeof item !== 'object') continue
-    if (item.role === 'assistant') {
-      count += 1
+  const { replies, toolCalls } = historyShape(list)
+  return replies + toolCalls
+}
+
+// Only numeric totals leave the adapter. Quoted history has the user role
+// and does not contribute to these structured item counts.
+function historyShape(items) {
+  const counts = { replies: 0, toolCalls: 0, toolResults: 0, reasoning: 0, toolLists: 0 }
+  for (const item of items) {
+    if (item?.role === 'assistant') {
+      counts.replies++
       if (Array.isArray(item.tool_calls))
-        count += item.tool_calls.filter(c => c && typeof c === 'object').length
-      continue
-    }
-    if (typeof item.type === 'string' && TOOL_CALL_TYPES.has(item.type)) count += 1
+        for (const call of item.tool_calls) if (call && typeof call === 'object') counts.toolCalls++
+    } else if (isToolCall(item)) counts.toolCalls++
+    else if (isToolOutput(item)) counts.toolResults++
+    else if (item?.type === 'reasoning') counts.reasoning++
+    else if (item?.type === 'mcp_list_tools') counts.toolLists++
   }
-  return count
+  return counts
 }
 
 // A cut between a call and a result invalidates the native tail. Group
 // overlapping intervals by ID, including parallel and interleaved results.
 // If a pair cannot be identified safely, preserve the surrounding history.
-function groupItems(list) {
+function groupItems(list, standalone = false) {
   const calls = new Map(),
+    functions = new Map(),
     ends = new Map(),
     ambiguous = new Set()
-  const register = (id, index) => {
-    if (!id || calls.has(id)) {
-      ambiguous.add(index)
-      if (calls.has(id)) ambiguous.add(calls.get(id))
-    } else calls.set(id, index)
+  const activeUser = list.findLastIndex(item => isUserItem(item) && !foldedGroup(item))
+  // A completed ID can start a new interval. Until then, additional
+  // results extend the same interval. Track nested calls independently
+  // even though their enclosing assistant message has just one index.
+  const register = (id, entry, pending = calls) => {
+    const previous = pending.get(id)
+    if (!id || (previous && !previous.resolved)) {
+      ambiguous.add(entry.index)
+      if (previous) {
+        ambiguous.add(previous.index)
+        previous.conflict = true
+      }
+    } else pending.set(id, entry)
   }
   for (let i = 0; i < list.length; i++) {
     const item = list[i]
     if (item?.role === 'assistant' && Array.isArray(item.tool_calls)) {
-      for (const call of item.tool_calls) register(call?.id || call?.call_id, i)
+      for (const call of item.tool_calls) register(call?.id || call?.call_id, { index: i })
     }
-    if (TOOL_CALL_TYPES.has(item?.type) && (item.call_id || item.id)) register(item.call_id || item.id, i)
+    // Legacy Chat functions have names but no IDs. A name can be reused
+    // once its result arrives, including across a protected instruction.
+    if (item?.role === 'assistant' && item.function_call)
+      register(item.function_call.name, { index: i }, functions)
+    if (isToolCall(item) && (item.call_id || item.id)) {
+      const entry = { index: i }
+      register(item.call_id || item.id, entry)
+      if (item.type === 'local_shell_call' && item.call_id && item.id && item.id !== item.call_id)
+        register(item.id, entry)
+    }
     if (isToolOutput(item)) {
-      const start = calls.get(item.tool_call_id || item.call_id || item.approval_request_id)
-      if (start === undefined) ambiguous.add(i)
-      else ends.set(start, i)
+      const id = item.tool_call_id || item.call_id || item.approval_request_id || item.id
+      const entry = item.role === 'function' ? functions.get(item.name) : calls.get(id)
+      if (!entry) {
+        ambiguous.add(i)
+        // With no ID we cannot safely separate an adjacent call from this result.
+        const previous = list[i - 1]
+        if (!id && (isToolCall(previous) || previous?.tool_calls)) ambiguous.add(i - 1)
+      } else {
+        ends.set(entry.index, i)
+        if (!entry.conflict) entry.resolved = true
+      }
     }
   }
+  for (const { index, resolved } of functions.values()) if (!resolved) ambiguous.add(index)
+  // A result for one nested call cannot complete its siblings.
+  for (const { index, resolved } of calls.values())
+    if (!resolved && ends.has(index)) ambiguous.add(index)
   const groups = []
   for (let start = 0; start < list.length; ) {
     let end = start,
       keep = false
     for (let i = start; i <= end; i++) {
-      if (isProtectedInstruction(list[i]) || ambiguous.has(i)) keep = true
+      if (i === activeUser || isProtectedInstruction(list[i]) || ambiguous.has(i)) keep = true
       end = Math.max(end, ends.get(i) ?? i)
     }
     const items = list.slice(start, end + 1)
-    groups.push({ items, cost: providerTurnCount(items), protected: keep })
+    const { replies, toolCalls, reasoning, toolLists } = historyShape(items)
+    const cost = replies + toolCalls
+    // Standalone uses replies and calls to trigger folding, then charges
+    // every reasoning item and MCP tool list to the recent window as well.
+    const budgetCost = standalone ? cost + reasoning + toolLists : cost
+    groups.push({ items, cost, budgetCost, protected: keep })
     start = end + 1
   }
   return groups
@@ -562,7 +689,7 @@ function countFoldedItem(audit, item) {
   if (item?.role === 'assistant') {
     audit.replies++
     audit.toolCalls += providerTurnCount([item]) - 1
-  } else if (TOOL_CALL_TYPES.has(item?.type)) audit.toolCalls++
+  } else if (isToolCall(item)) audit.toolCalls++
   else if (isToolOutput(item)) audit.toolResults++
   else if (item?.type === 'reasoning') {
     audit.reasoning++
@@ -599,10 +726,11 @@ function checkFoldedText(audit, item, parts) {
     content(item.content)
     if (Array.isArray(item.tool_calls)) item.tool_calls.forEach(args)
     if (item.function_call) args(item.function_call)
-  } else if (isToolOutput(item)) content(item.output !== undefined ? item.output : item.content)
+  } else if (hasStandardOutput(item)) content(item.output !== undefined ? item.output : item.content)
   else if (TOOL_CALL_TYPES.has(item?.type)) {
     args(item)
     check(item.input)
+    if (item.type === 'mcp_call') content(item.output)
   }
 }
 
@@ -635,9 +763,10 @@ function foldExcessModelTurns(
 
   const responsesInput = field === 'input'
   const useCompact = style === 'compact'
-  const preserve = responsesInput && !useCompact && policy !== 'summaries'
+  const standalone = style === 'standalone'
+  const preserve = responsesInput && !useCompact && !standalone && policy !== 'summaries'
   const target = preserve && policy === 'stable' ? stableTarget(before, budgetCap) : budgetCap
-  const groups = groupItems(list)
+  const groups = groupItems(list, standalone)
   if (responsesInput) {
     for (const group of groups) {
       if (group.items.some(nativeState)) group.protected = true
@@ -645,14 +774,15 @@ function foldExcessModelTurns(
   }
   // Protected groups remain native on either side of the cut. Reserve their
   // cost up front so a protected older call doesn't silently exceed the cap.
-  let charged = groups.reduce((sum, group) => sum + (group.protected ? group.cost : 0), 0)
+  let charged = groups.reduce((sum, group) => sum + (group.protected ? group.budgetCost : 0), 0)
   let kept = 0,
     cutIndex = groups.length
   for (let i = groups.length - 1; i >= 0; i--) {
     const group = groups[i]
-    const extra = group.protected ? 0 : group.cost
+    const extra = group.protected ? 0 : group.budgetCost
     if (charged + extra > target && kept >= MIN_NATIVE_TURNS) break
     charged += extra
+    // Reasoning alone cannot satisfy the minimum number of replies/calls.
     kept += group.cost
     cutIndex = i
   }
@@ -681,11 +811,9 @@ function foldExcessModelTurns(
   }
   const out = []
   const pending = []
+  const step = Math.max(1, chunk) * 4
   const flush = () => {
-    const step = Math.max(1, chunk) * 4
-    for (let i = 0; i < pending.length; i += step) {
-      out.push(archiveSegment(pending.slice(i, i + step), responsesInput, audit))
-    }
+    if (pending.length) out.push(markFolded(archiveSegment(pending, responsesInput, audit)))
     pending.length = 0
   }
   let folded = 0
@@ -702,6 +830,8 @@ function foldExcessModelTurns(
     }
 
     if (useCompact) {
+      // Never put the two sides of a linked call into separately evictable blobs.
+      if (pending.length + group.items.length > step) flush()
       for (const item of group.items) {
         countFoldedItem(audit, item)
         pending.push(item)
@@ -725,16 +855,16 @@ function foldExcessModelTurns(
         continue
       }
       countFoldedItem(audit, item)
-      const converted = convertItemToUser(item, responsesInput, audit)
+      const converted = convertItemToUser(item, responsesInput, audit, standalone)
       if (converted && converted.parts.length) {
         const message = losslessMessage(converted, !marked)
         checkFoldedText(audit, item, message.content)
-        out.push(message)
+        out.push(markFolded(message, group))
         marked = true
       } else {
         // Nothing replayable: keep a minimal text trace rather than dropping it.
         audit.fallbackItems++
-        out.push(archiveSegment([item], responsesInput, audit))
+        out.push(markFolded(archiveSegment([item], responsesInput, audit), group))
       }
       folded++
     }
@@ -806,6 +936,7 @@ module.exports = {
   countModelTurns,
   getTurnList,
   groupItems,
+  historyShape,
   providerTurnCount,
   encryptedReasoning,
   synthesizeSessionKey,

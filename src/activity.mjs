@@ -110,7 +110,7 @@ export function activity(changed, log, { usage, health } = {}) {
       changed()
     }
     const attempts = []
-    let hold, lease, attemptUsage, attemptReplyBytes, attemptInput, limitReason
+    let hold, lease, attemptUsage, attemptReplyBytes, attemptInput, limitReason, attemptNote
     function saveAttempt() {
       if (!hold) return
       if (attemptUsage) attempts.push(attemptUsage)
@@ -194,6 +194,7 @@ export function activity(changed, log, { usage, health } = {}) {
       },
       providerResponse(status) {
         row.providerStatus = Number(status)
+        if (attemptNote) attemptNote.providerStatus = row.providerStatus
       },
       providerReport(report) {
         // Several stream events can repeat the same snapshot. Keep only the
@@ -214,8 +215,15 @@ export function activity(changed, log, { usage, health } = {}) {
       terminal(event) {
         row.terminalEvent = event
       },
-      providerError(code, reason) {
-        if (knownProviderCode(code)) row.providerCode = code
+      providerError(code, reason, turns) {
+        if (knownProviderCode(code)) {
+          row.providerCode = code
+          if (attemptNote) attemptNote.providerCode = code
+        }
+        if (code === 'session_turn_limit_exceeded' && Number.isSafeInteger(turns)) {
+          row.reportedTurns = turns
+          if (attemptNote) attemptNote.reportedTurns = turns
+        }
         if (transportFailures.has(reason) || reason === 'rate_limit_exceeded') row.lastFailureCause = reason
       },
       healthLease(value) {
@@ -223,6 +231,20 @@ export function activity(changed, log, { usage, health } = {}) {
       },
       usage(detail) {
         if (detail) attemptUsage = detail
+      },
+      reportedInputTokens(count) {
+        if (!Number.isSafeInteger(count) || count < 0 || count === row.reportedInputTokens) return
+        row.reportedInputTokens = count
+        if (attemptNote) attemptNote.reportedInputTokens = count
+        changed()
+      },
+      archived(success) {
+        const budget = row.history.budget
+        budget.archiveSaved = success
+        budget.archiveFailed = !success
+        note('TurnSafe', success ? 'Older folded items archived locally' : 'Local archive write failed', {
+          items: budget.evictedItems,
+        })
       },
       reserve(body, model, outputReserve, attempts) {
         const held = usage.reserve({ provider, profile, model, input: body, outputReserve, attempts })
@@ -246,6 +268,7 @@ export function activity(changed, log, { usage, health } = {}) {
       history(detail) {
         const previous = row.history
         row.history = detail
+        if (detail.budget?.evictedItems) detail.budget.archiveSaved = false
         if (detail.folded && !previous?.folded) inc('folds')
         if (previous) inc('corrections')
         if (previous && row.contextEstimate) {
@@ -262,6 +285,13 @@ export function activity(changed, log, { usage, health } = {}) {
           context: detail.context,
           contextPercent: detail.contextPercent,
         })
+        if (detail.budget?.nearLimit) {
+          const { blocked, estimatedInputTokens, maxInputTokens } = detail.budget
+          note('TurnSafe', blocked ? 'Input token limit exceeded' : 'Warning · at least 85% of input limit', {
+            estimatedInputTokens,
+            maxInputTokens,
+          })
+        }
       },
       attempt(bytes) {
         if (row.tries) saveAttempt()
@@ -271,6 +301,8 @@ export function activity(changed, log, { usage, health } = {}) {
         attemptInput = Number.isSafeInteger(bytes) ? Math.ceil(bytes / 4) : (row.inputEstimate ?? 0)
         delete row.providerStatus
         delete row.providerCode
+        delete row.reportedTurns
+        delete row.reportedInputTokens
         delete row.providerReport
         delete row.lastFailureCause
         row.status = 'Sending'
@@ -283,6 +315,19 @@ export function activity(changed, log, { usage, health } = {}) {
               : 'Request coordinator',
           'Attempt ' + row.tries
         )
+        // Keep one numeric snapshot per attempt. A correction can replace
+        // row.history before the preceding attempt's usage is reconciled.
+        attemptNote = row.timeline.at(-1)
+        if (row.history?.budget) {
+          const { originalInputTokens, estimatedInputTokens, maxInputTokens, evictedItems } =
+            row.history.budget
+          Object.assign(attemptNote, {
+            originalInputTokens,
+            estimatedInputTokens,
+            maxInputTokens,
+            evictedItems,
+          })
+        }
       },
       retry(cause, delay, detail) {
         row.status = 'Waiting'
@@ -291,7 +336,7 @@ export function activity(changed, log, { usage, health } = {}) {
         note(
           ['context', 'compaction', 'reasoning'].includes(cause) ? 'TurnSafe' : 'RelayDesk',
           detail || cause,
-          { delay }
+          { delay, cause }
         )
       },
       received() {

@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
+import { MAX_INPUT_TOKENS } from './input-budget.cjs'
 import { check, ensureDir, InputError, int, newToken, same } from './storage.mjs'
 import { readRegistryFile, saveRegistryFile, protectRegistry, backupConfig } from './vault.mjs'
 
@@ -124,6 +125,12 @@ export function providerDraft(input, previous, port) {
 }
 function profile(input, previous) {
   const setting = (field, fallback) => input[field] ?? previous?.[field] ?? fallback
+  // Omit the limit to keep the current setting, or pass null to use the gateway default.
+  const { maxInputTokens = previous?.maxInputTokens ?? null } = input
+  // An additive flag keeps the saved configuration readable by v1.3.0.
+  const foldStyle = oneOf(setting('foldStyle', 'lossless'), ['lossless', 'compact'])
+  const standaloneFolding = bool(setting('standaloneFolding', false))
+  check(!standaloneFolding || foldStyle === 'lossless', 'Choose either Standalone TurnSafe or Compact.')
   const compactThreshold = int(setting('compactThreshold', 0), 'Provider compaction threshold', 0, 100000000)
   check(
     !compactThreshold || compactThreshold >= 1000,
@@ -137,7 +144,10 @@ function profile(input, previous) {
     maxAttempts: int(setting('maxAttempts', 3), 'Total attempts', 1, 8),
     timeoutSec: int(setting('timeoutSec', 900), 'Total timeout', 5, 3600),
     keepTurns: int(setting('keepTurns', 80), 'Native history budget', 4, 10000),
-    foldStyle: oneOf(setting('foldStyle', 'lossless'), ['lossless', 'compact']),
+    maxInputTokens:
+      maxInputTokens === null ? null : int(maxInputTokens, 'Maximum input tokens', 1, MAX_INPUT_TOKENS),
+    foldStyle,
+    standaloneFolding,
     reasoningPolicy: oneOf(setting('reasoningPolicy', 'auto'), ['auto', 'stable', 'summaries']),
     compactThreshold,
     concurrency: int(setting('concurrency', 0), 'Profile concurrency', 0, 512),
@@ -230,7 +240,9 @@ function envRecords(env, port) {
         providerId: fixed.id,
         mode: 'turnsafe',
         keepTurns: Math.max(4, Number(env.TURNSAFE_KEEP_TURNS || 80)),
-        foldStyle: env.TURNSAFE_FOLD_STYLE || 'lossless',
+        foldStyle:
+          env.TURNSAFE_FOLD_STYLE === 'standalone' ? 'lossless' : env.TURNSAFE_FOLD_STYLE || 'lossless',
+        standaloneFolding: env.TURNSAFE_FOLD_STYLE === 'standalone',
         reasoningPolicy: env.TURNSAFE_REASONING_POLICY || 'auto',
         compactThreshold: Number(env.TURNSAFE_COMPACT_THRESHOLD || 0),
       }),
@@ -344,7 +356,9 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
           maxAttempts,
           timeoutSec,
           keepTurns,
+          maxInputTokens,
           foldStyle,
+          standaloneFolding,
           reasoningPolicy,
           compactThreshold,
           concurrency,
@@ -359,7 +373,9 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
           maxAttempts,
           timeoutSec,
           keepTurns,
+          maxInputTokens,
           foldStyle,
+          standaloneFolding,
           reasoningPolicy,
           compactThreshold,
           concurrency,

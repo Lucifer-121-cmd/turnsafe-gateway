@@ -155,11 +155,15 @@ test('existing profiles upgrade in memory and the new reasoning options persist 
   const before = JSON.parse(fs.readFileSync(file, 'utf8'))
   delete before.providers[0].nativeCompact
   delete before.profiles[0].reasoningPolicy
+  delete before.profiles[0].standaloneFolding
   delete before.profiles[0].compactThreshold
+  delete before.profiles[0].maxInputTokens
   fs.writeFileSync(file, JSON.stringify(before))
   const upgrade = openRegistry(dir)
   const { provider, profile } = upgrade.authenticate(token)
   assert.equal(provider.nativeCompact, false)
+  assert.equal(profile.standaloneFolding, false)
+  assert.equal(profile.maxInputTokens, null)
   assert.deepEqual(
     [profile.reasoningPolicy, profile.compactThreshold, profile.keepTurns, profile.foldStyle],
     ['auto', 0, 80, 'lossless']
@@ -183,12 +187,73 @@ test('existing profiles upgrade in memory and the new reasoning options persist 
   assert.doesNotMatch(JSON.stringify(restored.view()), /mock-old-provider/)
 })
 
+test('profiles sharing a provider can set, retain and clear independent input token limits', t => {
+  const { dir, registry, add, edit, get } = setup(t)
+  const { profileId: id, providerId, keyId } = add('Main', { mode: 'combined' })
+  const token = get(keyId)
+  const main = { id, name: 'Main', providerId }
+  assert.equal(registry.view().profiles[0].maxInputTokens, null)
+  edit('profile', { ...main, maxInputTokens: 240000 })
+  edit('profile', { name: 'Small', providerId, mode: 'turnsafe', maxInputTokens: 1 })
+  edit('profile', { ...main, keepTurns: 50 })
+  const saved = openRegistry(dir)
+  assert.equal(saved.authenticate(token).profile.maxInputTokens, 240000)
+  assert.deepEqual(
+    saved.view().profiles.map(p => p.maxInputTokens),
+    [240000, 1]
+  )
+  edit('profile', { ...main, maxInputTokens: null })
+  const config = JSON.parse(fs.readFileSync(join(dir, 'config.json'), 'utf8'))
+  assert.deepEqual(
+    config.profiles.map(p => p.maxInputTokens),
+    [null, 1]
+  )
+  assert.equal(openRegistry(dir).authenticate(token).profile.maxInputTokens, null)
+})
+
+test('invalid input token limits cannot replace a saved limit on edit or restore', t => {
+  const { dir, registry, add, edit } = setup(t)
+  add('Main', { mode: 'turnsafe' })
+  edit('profile', { ...registry.view().profiles[0], maxInputTokens: 120000 })
+  const before = registry.view()
+  const config = JSON.parse(fs.readFileSync(join(dir, 'config.json'), 'utf8'))
+  for (const maxInputTokens of [0, -1, 1.5, 240001, '100', '', false]) {
+    assert.throws(() => edit('profile', { ...before.profiles[0], maxInputTokens }), /Maximum input tokens/)
+    config.profiles[0].maxInputTokens = maxInputTokens
+    assert.throws(() => registry.restore(config, true), /Maximum input tokens/)
+  }
+  assert.deepEqual(registry.view(), before)
+  assert.deepEqual(openRegistry(dir).view(), before)
+})
+
+test('standalone folding is opt-in per profile, persists and retains the previous reasoning setting', t => {
+  const { dir, registry, add, edit, get } = setup(t)
+  const first = add('Main', { mode: 'combined' })
+  add('Other', { mode: 'turnsafe' })
+  const token = get(first.keyId)
+  const [p] = registry.view().profiles
+  assert.equal(p.standaloneFolding, false)
+  edit('profile', { ...p, reasoningPolicy: 'stable', standaloneFolding: true, keepTurns: 60 })
+  const saved = openRegistry(dir)
+  const profile = saved.authenticate(token).profile
+  assert.equal(profile.foldStyle, 'lossless')
+  assert.equal(profile.standaloneFolding, true)
+  assert.equal(profile.keepTurns, 60)
+  assert.equal(saved.view().profiles[1].standaloneFolding, false)
+  saved.edit('profile', { ...profile, revision: saved.revision, standaloneFolding: false })
+  const restored = openRegistry(dir).authenticate(token).profile
+  assert.equal(restored.reasoningPolicy, 'stable')
+  assert.equal(restored.standaloneFolding, false)
+})
+
 test('invalid reasoning options leave both live and saved profiles unchanged', t => {
   const { dir, registry, add, edit } = setup(t)
   add('Local', { mode: 'combined' })
   const config = registry.view()
   for (const values of [
     { reasoningPolicy: 'invalid' },
+    { standaloneFolding: 'false' },
+    { standaloneFolding: true, foldStyle: 'compact' },
     { compactThreshold: 999 },
     { compactThreshold: -1 },
     { compactThreshold: 1.5 },
@@ -207,14 +272,17 @@ test('environment setup never copies environment secrets, migration previews con
     TURNSAFE_UPSTREAM_API_KEY: 'private-upstream',
     TURNSAFE_UPSTREAM: 'https://legacy.invalid/v1',
     TURNSAFE_REASONING_POLICY: 'summaries',
+    TURNSAFE_FOLD_STYLE: 'standalone',
     TURNSAFE_NATIVE_COMPACT: '1',
     TURNSAFE_COMPACT_THRESHOLD: '130000',
   }
   const { dir, registry, edit } = setup(t, { env })
   assert.equal(registry.authenticate(env.TURNSAFE_API_KEY).profile.mode, 'turnsafe')
   assert.equal(registry.view().profiles[0].reasoningPolicy, 'summaries')
+  assert.equal(registry.view().profiles[0].standaloneFolding, true)
   assert.equal(registry.view().providers[0].nativeCompact, true)
   assert.equal(registry.view().profiles[0].compactThreshold, 130000)
+  assert.equal(registry.view().profiles[0].maxInputTokens, null)
   assert.equal(registry.view().profiles[0].readOnly, true)
   assert.throws(() => edit('provider-delete', { id: 'env-turnsafe' }))
   const p = {
@@ -312,6 +380,7 @@ test('keyring mode stores encrypted configuration and changes the portal secret 
 test('encrypted backup previews, rejects a wrong passphrase, and restores with the destination encryption policy', t => {
   const { dir, registry, add, edit } = setup(t)
   add('Source')
+  edit('profile', { ...registry.view().profiles[0], mode: 'combined', maxInputTokens: 150000 })
   const target = join(dir, 'snapshot.ugbackup')
   registry.backup(target, 'an independent long backup passphrase')
   if (process.platform !== 'win32') assert.equal(fs.statSync(target).mode & 0o777, 0o600)
@@ -320,6 +389,7 @@ test('encrypted backup previews, rejects a wrong passphrase, and restores with t
   const result = registry.restore(plain.config)
   assert.equal(result.providers, 1)
   assert.equal(registry.view().providers[0].name, 'Source')
+  edit('profile', { ...registry.view().profiles[0], maxInputTokens: null })
   edit('provider', {
     id: registry.view().providers[0].id,
     name: 'Target',
@@ -328,4 +398,5 @@ test('encrypted backup previews, rejects a wrong passphrase, and restores with t
   })
   registry.restore(plain.config, true)
   assert.equal(registry.view().providers[0].name, 'Source')
+  assert.equal(openRegistry(dir).view().profiles[0].maxInputTokens, 150000)
 })

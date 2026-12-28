@@ -131,6 +131,19 @@ test('replays exact body, URL and API headers through 429, 503, 529 and queue er
   await assertResults(calls, '200 OK')
 })
 
+test('does not retry an oversized 429 body before classifying its session error', async t => {
+  const body = Buffer.from(
+    JSON.stringify({ error: { code: 'session_turn_limit_exceeded', message: 'x'.repeat(2 * 1024 * 1024) } })
+  )
+  const { send, requests, calls } = await harness(t, res =>
+    res.writeHead(429, { 'content-type': 'application/json' }).end(body)
+  )
+  const result = await send('{"model":"fixture","input":"hello"}')
+  assert.equal(result.status, 429)
+  assert.equal(requests.length, 1)
+  await assertResults(calls, '429 Too Many Requests')
+})
+
 const streaming = '{"model":"model","stream":true}'
 const created = 'event: response.created\r\ndata: {"type":"response.created","id":"first"}\r\n\r\n'
 const delta =

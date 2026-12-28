@@ -8,6 +8,14 @@ TurnSafe Gateway is a local proxy for coding assistants that use the OpenAI-comp
 
 [Quick start](#quick-start) · [Upgrade from TurnSafe Proxy](#upgrading) · [Operator guide](docs/guide.md) · [Releases](https://github.com/Lucifer-121-cmd/turnsafe-gateway/releases)
 
+> **Local trial · 1.3.1-rc.4 (unreleased)**
+>
+> To share a test run, open **Activity**, filter to the requests you need and choose **[Download logs](docs/guide.md#download-logs)** before restarting. The JSON file replaces names with labels and excludes prompts, responses and credentials.
+>
+> TurnSafe and Combined now check the full request against a default limit of **230,000 estimated input tokens**. When necessary, the gateway moves the oldest folded messages to a **private plaintext archive** on this machine. Check [how it works and where data goes](docs/guide.md#input-token-limit) before using sensitive data. RelayDesk alone keeps its original behavior.
+>
+> To match the old proxy's folding window, use **TurnSafe** or **Combined**. In **Profiles → Edit**, select **Older history → Standalone TurnSafe**, **Start folding after → 80** and **Maximum input tokens → 230000**. Existing profiles retain their settings. See the [side-by-side checks](VERIFICATION.md) and [trial instructions](docs/guide.md#standalone-turnsafe).
+
 ![TurnSafe Gateway dashboard showing 30 delivered requests, five retries and ten requests with folding on a demo provider](docs/dashboard.png)
 
 *Demo traffic from a local test provider. Times and costs are illustrative.*
@@ -22,7 +30,7 @@ cd turnsafe-gateway
 npm start
 ```
 
-You can also [download the release ZIP](https://github.com/Lucifer-121-cmd/turnsafe-gateway/releases/latest), extract it, and run `npm start` in the extracted folder.
+For the trial, use the `master` checkout above. The [latest release ZIP](https://github.com/Lucifer-121-cmd/turnsafe-gateway/releases/latest) may have an earlier version. Check the version shown on the dashboard.
 
 1. Open the **private dashboard link** printed in your terminal. Run `npm run portal` in a second terminal if you need the link again. Keep it private.
 2. Enter a provider name, API root such as `https://api.example.com/v1`, and provider key. Pick the endpoints your provider supports. Choose **Combined** for both engines and click **Save provider**.
@@ -57,9 +65,15 @@ Both engines run inside one process. A key that follows the active profile lets 
 
 - **Providers** lets you edit a saved name, URL or key. A URL change requires re-entering the provider key.
 - **Activity** shows retries, timing, estimated costs and history details. **Sessions** shows how many requests needed folding.
-- **Profiles** lets you set the history window, retry budget, concurrency and estimated daily spending limit.
+- **Profiles** lets you set the history window, input token limit, retry budget, concurrency and estimated daily spending limit.
 
 See [direct client and CC Switch setup](docs/guide.md#connect-a-client), [API routes](docs/guide.md#api-routes) and [provider settings](docs/guide.md#connect-a-provider).
+
+## How much history reaches the provider?
+
+**Profiles → Edit → Maximum input tokens** sets the estimated cap for one TurnSafe or Combined profile. A blank field uses the gateway default. To change the default, launch with `TURNSAFE_MAX_INPUT_TOKENS=230000` or another whole number from 1 to 240,000. No tokenizer installation is needed.
+
+Open **Activity → Request details → History** to compare the estimate before and after archiving with the provider's input count when available. The gateway warns at 85%. It blocks an attempt if protected content still exceeds the cap (HTTP 413) or if it cannot save the archive (HTTP 507). Archived messages stay on disk until you remove them. The gateway never automatically adds them back. [Read the details](docs/guide.md#input-token-limit).
 
 ## What does 189 → 80 mean?
 
@@ -101,6 +115,7 @@ The gateway listens on loopback. Requests go to the provider you select. **Crede
 ```sh
 npm run check
 npm test
+npm run verify:budget
 npm run verify:offline
 npm run verify
 npm run verify:load
@@ -108,6 +123,12 @@ npm run verify:load
 
 The checks use disposable data and synthetic providers. The load test requires OpenSSL. See [verification results](VERIFICATION.md), the [security policy](SECURITY.md) and the [changelog](CHANGELOG.md).
 
+With a trusted copy of the 0.1.0 source, run `npm run verify:standalone -- /path/to/original-turnsafe` to compare the HTTP bodies sent by both gateway modes against the original. This loads JavaScript from that directory and directs all test requests to a temporary local server.
+
+For the separate standalone proxy, [apply its optional patch](VERIFICATION.md#standalone-proxy-patch) to a fresh copy of the legacy revision. The gateway already includes its own folding and input checks.
+
 ## License and credits
+
+The estimator uses a small [MIT-licensed subset of gpt-tokenizer 3.4.0 encoding data](src/word-ranks.json). [Rebuild the table](scripts/build-word-ranks.cjs) from a local copy of that package if needed.
 
 [MIT](LICENSE) © 2026 Lucifer-121-cmd. TurnSafe Gateway brings together [TurnSafe Proxy](https://github.com/Lucifer-121-cmd/turnsafe-gateway/tree/legacy) and [RelayDesk Proxy](https://github.com/Lucifer-121-cmd/relaydesk_proxy). The [Tabler icons](web/tabler-LICENSE.txt) and [bundled fonts](web/fonts) retain their original licenses. This independent project has no affiliation with the clients or providers it supports.

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { foldExcessModelTurns, providerTurnCount } from '../src/session-adapter.cjs'
 import { compatibilityError, providerReport } from '../src/reasoning.mjs'
 import { historyStore } from '../src/history.mjs'
+import { estimateInputTokens } from '../src/input-budget.cjs'
 import { trace } from '../web/ui.js'
 
 const reason = n => ({
@@ -206,6 +207,58 @@ test('body limit can use summaries locally while preserving exact recent history
   assert.equal(records[0].sessionFolds, 1)
   assert.equal(records[0].sessionRequests, 1)
   plan.finish(true)
+})
+
+test('input budget drops only gateway-added compaction when it prevents a fit', t => {
+  const body = { model: 'fixture', input: 'ordinary text' }
+  const maxInputTokens = estimateInputTokens(body)
+  const { begin, records } = sample(t, { maxInputTokens, compactThreshold: 10000 })
+  const session = begin(body)
+  assert.equal(session.prepared, body)
+  assert.equal(session.blocked, false)
+  assert.deepEqual(records[0].reasoning.fallbacks, ['threshold-size'])
+  const explicit = { ...body, context_management: [{ type: 'compaction', compact_threshold: 10000 }] }
+  const second = begin(explicit)
+  assert.equal(second.blocked, true)
+  assert.equal(second.prepared, explicit)
+  assert.deepEqual(records[1].reasoning.fallbacks, [])
+})
+
+test('input budget fits the folded quotes before the byte limit can discard older reasoning', t => {
+  const body = { input: chat(6) }
+  body.input[2].content = 'old result '.repeat(2000)
+  const maxBodyBytes = Buffer.byteLength(JSON.stringify(body))
+  const { begin, records } = sample(t, { keepTurns: 4, maxInputTokens: 4500 }, { maxBodyBytes })
+  const session = begin(body)
+  assert.equal(session.blocked, false)
+  assert.ok(Buffer.byteLength(JSON.stringify(session.prepared)) <= maxBodyBytes)
+  assert.equal(records[0].budget.evictedItems, 1)
+  assert.deepEqual(original(session.prepared.input), original(body.input))
+  assert.deepEqual(records[0].reasoning.fallbacks, [])
+})
+
+test('input budget declines a context retry that is smaller in bytes but larger in tokens', t => {
+  const reply = content => ({ role: 'assistant', content })
+  const body = {
+    input: [
+      reply('🌍'.repeat(800)),
+      // Numeric runs make this synthetic opaque payload cheaper per byte
+      // than the emoji quote the summary would bring back into the body.
+      { ...reason(1), encrypted_content: 'gAAA0123456789123'.repeat(200) },
+      reply('b'.repeat(600)),
+      ...Array.from({ length: 4 }, () => reply('recent')),
+      { role: 'user', content: 'latest' },
+    ],
+  }
+  const maxInputTokens = estimateInputTokens(fold(body.input, 'auto', 4).body) - 1
+  const { begin, records } = sample(t, { keepTurns: 4, maxInputTokens })
+  const session = begin(body)
+  const bytes = Buffer.from(JSON.stringify(session.prepared))
+  const retry = fold(body.input, 'summaries', 4).body
+  assert.ok(Buffer.byteLength(JSON.stringify(retry)) < bytes.length)
+  assert.ok(estimateInputTokens(retry) > records[0].budget.estimatedInputTokens)
+  assert.equal(session.correct(bytes, 'context'), undefined)
+  assert.equal(records.length, 1)
 })
 
 test('diagnostics count removals and explicit empty reports and ignore unrecognized records', () => {

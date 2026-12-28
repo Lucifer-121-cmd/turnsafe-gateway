@@ -1,6 +1,6 @@
 {
   "name": "turnsafe-gateway",
-  "version": "1.3.0",
+  "version": "1.3.1-rc.4",
   "private": true,
   "description": "Local AI gateway with provider profiles, streaming retries and long conversation history folding.",
   "type": "module",
@@ -27,6 +27,8 @@
     "check": "node scripts/check.mjs",
     "verify": "node scripts/verify.mjs",
     "verify:offline": "node scripts/verify.mjs --memory",
+    "verify:standalone": "node scripts/verify-standalone.mjs",
+    "verify:budget": "node --test --test-isolation=none test/input-budget.test.cjs test/budget-adapter.test.cjs test/budget-tool-text.test.cjs test/fold-archive.test.cjs test/budget-ui.test.mjs && node --test --test-isolation=none --test-name-pattern=\"input budget\" test/gateway.test.mjs test/reasoning.test.mjs",
     "verify:dom": "node scripts/dom-test.mjs",
     "verify:load": "node scripts/load.mjs",
     "verify:browser": "node scripts/browser.mjs"

@@ -10,8 +10,11 @@ import { Readable, Writable } from 'node:stream'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { main } from '../src/cli.mjs'
+import pkg from '../package.json' with { type: 'json' }
 
 const memory = process.argv.includes('--memory')
+// Verify that the launch environment, profile override and restart agree.
+process.env.TURNSAFE_MAX_INPUT_TOKENS = '220000'
 if (memory) {
   delete process.env.GATEWAY_TEST_TCP
   const { installMemoryTransport } = await import('../test/memory.mjs')
@@ -45,6 +48,7 @@ async function launch(busy, answer) {
     stdout: output,
   })
   assert.match(printed, /TurnSafe Gateway · listening on /)
+  assert.ok(printed.includes('Version   ' + pkg.version))
   assert.equal(printed.includes('Please type a new port'), Boolean(busy))
   return url(active.service.server.address().port)
 }
@@ -77,6 +81,7 @@ async function run() {
   assert.equal(active.service.server.address().address, host)
   const health = await (await local('/healthz')).json()
   assert.equal(health.name, 'TurnSafe Gateway')
+  assert.equal(health.version, pkg.version)
   assert.equal(health.ok, true)
   const headers = { ...json, 'x-gateway': '1', origin: root }
   const post = async (path, payload) => {
@@ -94,6 +99,8 @@ async function run() {
     revision: active.service.settings().revision,
   })
   const { token } = await post('reveal', { id: keyId, revision: config.revision })
+  assert.equal(config.gatewayVersion, pkg.version)
+  assert.equal(config.defaultMaxInputTokens, 220000)
   const request = {
     method: 'POST',
     headers: { ...json, authorization: 'Bearer ' + token },
@@ -122,6 +129,12 @@ async function run() {
   const stats = await (await local('/stats', { headers: request.headers })).json()
   assert.equal(stats.totals.requests, 2)
   assert.equal(stats.totals.attempts, 3)
+  await post('profile', {
+    ...config.profiles[0],
+    revision: config.revision,
+    standaloneFolding: true,
+    maxInputTokens: 230000,
+  })
   await active.stop()
   const restarted = await launch()
   assert.equal(restarted, root)
@@ -129,9 +142,94 @@ async function run() {
   assert.ok(active.service.snapshot().usage[0].inputTokens > 0)
   const next = await local('/v1/responses', request)
   assert.match(await next.text(), /response.completed/)
+  assert.equal(seen.at(-1).body, request.body)
+  // Resuming through either path must apply the saved policy on the very
+  // first long request, without relying on previous gateway session state.
+  const input = Array.from({ length: 120 }, (_, i) => [
+    { type: 'reasoning', encrypted_content: 'fixture-' + i, summary: [] },
+    { role: 'assistant', content: 'reply-' + i },
+  ]).flat()
+  const resumed = JSON.stringify({ session_id: 'resumed', input, model: 'fixture', stream: true })
+  const initial = await local('/v1/responses', { ...request, body: resumed })
+  assert.match(await initial.text(), /response.completed/)
+  const forwarded = await fetch(url(forwarder) + '/v1/responses', {
+    method: 'POST',
+    headers: json,
+    body: resumed,
+  })
+  assert.match(await forwarded.text(), /response.completed/)
+  assert.equal(seen.length, 6)
+  assert.equal(seen[4].body, seen[5].body)
+  const prepared = JSON.parse(seen[4].body)
+  assert.equal(prepared.session_id, 'resumed')
+  assert.deepEqual(prepared.input.slice(-80), input.slice(-80))
+  assert.ok(prepared.input.slice(0, -80).every(item => item.role === 'user'))
+  const final = await (await local('/stats', { headers: request.headers })).json()
+  assert.equal(final.config.foldStyle, 'standalone')
+  assert.equal(final.config.maxInputTokens, 230000)
+  assert.equal(final.totals.folds, 2)
+  assert.equal(final.activity[0].history.forwarded, 40)
+  // Force real archive I/O at the default ceiling, including a first call
+  // through the intermediary. Verify the exact retained and saved messages.
+  const prefix = Array.from({ length: 100 }, (_, i) => [
+    { type: 'function_call', name: 'lookup', call_id: 'call-' + i, arguments: '{}' },
+    { type: 'function_call_output', call_id: 'call-' + i, output: i + ' ' + '1 2 3 4 5 '.repeat(320) },
+  ]).flat()
+  const large = {
+    model: 'fixture',
+    session_id: 'oversize',
+    input: [...prefix, ...input.slice(-80)],
+    stream: true,
+  }
+  const largeRequest = JSON.stringify(large)
+  const forwardedLarge = await fetch(url(forwarder) + '/v1/responses', {
+    method: 'POST',
+    headers: json,
+    body: largeRequest,
+  })
+  assert.match(await forwardedLarge.text(), /response.completed/)
+  const directLarge = await local('/v1/responses', { ...request, body: largeRequest })
+  assert.match(await directLarge.text(), /response.completed/)
+  assert.equal(seen.length, 8)
+  assert.equal(seen[6].body, seen[7].body)
+  const { budget } = active.service.snapshot().activity[0].history
+  assert.ok(budget.originalInputTokens > 250000 && budget.estimatedInputTokens <= 230000)
+  assert.ok(budget.archiveSaved && budget.evictedItems > 0 && budget.evictedItems % 2 === 0)
+  const archive = join(dir, 'fold-archive')
+  const owners = fs.readdirSync(archive)
+  assert.equal(owners.length, 1)
+  const owner = join(archive, owners[0])
+  const manifests = fs.readdirSync(owner).filter(name => name.endsWith('.json'))
+  assert.equal(manifests.length, 1)
+  const manifest = JSON.parse(fs.readFileSync(join(owner, manifests[0])))
+  const records = manifest.chunks.flatMap(hash =>
+    JSON.parse(fs.readFileSync(join(owner, 'chunks', hash + '.json')))
+  )
+  assert.equal(records.length, budget.evictedItems)
+  const { foldExcessModelTurns } = await import('../src/session-adapter.cjs')
+  const assembled = foldExcessModelTurns(large, 80, 70, 'standalone').body.input
+  assert.deepEqual(
+    records,
+    assembled.slice(0, records.length).map((item, index) => ({ index, item }))
+  )
+  const sent = JSON.parse(seen[7].body)
+  assert.match(
+    sent.input[0].content[0].text,
+    new RegExp('archived ' + records.length + ' older folded items')
+  )
+  assert.deepEqual(sent.input.slice(1), assembled.slice(records.length))
+  console.log(
+    'Oversized input verified on both routes',
+    budget.originalInputTokens,
+    '→',
+    budget.estimatedInputTokens,
+    'tokens,',
+    records.length,
+    'saved items and one deduplicated manifest.'
+  )
   console.log(
     (memory ? 'Memory transport' : 'Loopback TCP') +
-      ' verified busy port, saved restart, onboarding, direct request, simulated intermediary and bounded retry.'
+      ' verified busy port, saved restart, onboarding, bounded retry and identical standalone folding directly and through a simulated intermediary.'
   )
 }
 try {

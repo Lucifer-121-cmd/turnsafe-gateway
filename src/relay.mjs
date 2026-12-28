@@ -3,7 +3,15 @@ import https from 'node:https'
 import { once } from 'node:events'
 import { finished } from 'node:stream/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { createGunzip, createBrotliDecompress, createInflate } from 'node:zlib'
+import { promisify } from 'node:util'
+import {
+  createGunzip,
+  createBrotliDecompress,
+  createInflate,
+  gunzip,
+  brotliDecompress,
+  inflate,
+} from 'node:zlib'
 import {
   permanent,
   contextError,
@@ -11,9 +19,11 @@ import {
   errorFrame,
   forwardEvents,
   knownProviderCode,
+  sessionLimit,
+  eventSessionLimit,
   Pushback,
 } from './stream.mjs'
-import { extractUsage } from './usage.mjs'
+import { extractInputTokens, extractUsage } from './usage.mjs'
 import { compatibilityError, providerReport } from './reasoning.mjs'
 
 export const DEFAULT_RETRY = Object.freeze({
@@ -199,7 +209,7 @@ function backoff(retry, number, hint) {
 }
 
 function eventSource(response) {
-  const encoding = response.headers['content-encoding']
+  const encoding = response.headers['content-encoding']?.toLowerCase()
   if (!encoding || encoding === 'identity') return response
   const decode = new Map([
     ['gzip', createGunzip],
@@ -211,6 +221,13 @@ function eventSource(response) {
   response.on('error', error => decoder.destroy(error))
   return response.pipe(decoder)
 }
+
+const probeLimit = 1024 * 1024
+const bodyDecoders = new Map([
+  ['gzip', promisify(gunzip)],
+  ['br', promisify(brotliDecompress)],
+  ['deflate', promisify(inflate)],
+])
 
 // Probe small JSON responses before committing. Some providers return queue
 // errors inside a 200 or 400 envelope. Large or binary downloads stream with
@@ -231,17 +248,22 @@ async function transfer(response, write, expectAnswer, replay) {
       'The provider returned HTML instead of an inference response. Check the API root.'
     )
   }
-  const json = /json/i.test(type) && !response.headers['content-encoding']
+  const encoding = response.headers['content-encoding']?.toLowerCase()
+  const encoded = encoding && encoding !== 'identity'
+  const json = /json/i.test(type)
   let probe = !type || json || status >= 400 || (expectAnswer && /^text\/plain/i.test(type))
   const parts = []
   let bytes = 0
   for await (const chunk of response) {
     bytes += chunk.length
-    if (probe && bytes <= 1024 * 1024) {
+    if (probe && bytes <= probeLimit) {
       parts.push(chunk)
       continue
     }
-    if (reason && replay(reason)) throw new Pushback(reason, status)
+    // A large 429 body may hide a hard session refusal. Forward it once so the
+    // gateway never retries an unclassified session error. Large 5xx bodies
+    // retain RelayDesk's normal temporary-failure retry behavior.
+    if (status >= 500 && replay(reason)) throw new Pushback(reason, status)
     if (probe) {
       for (const part of parts) await write(part)
       probe = false
@@ -251,15 +273,29 @@ async function transfer(response, write, expectAnswer, replay) {
   if (expectAnswer && status === 200 && !bytes) throw new Pushback('network')
   if (!probe && bytes) return
   const body = Buffer.concat(parts)
-  let data
-  if (body.length && !response.headers['content-encoding']) {
+  // Some providers compress despite Accept-Encoding: identity. Decode a
+  // bounded copy for inspection only. Forward the original wire bytes.
+  let inspected = body
+  if (encoded && body.length) {
+    const decode = bodyDecoders.get(encoding)
+    if (!decode) return write(body)
     try {
-      data = JSON.parse(body)
+      inspected = await decode(body, { maxOutputLength: probeLimit })
     } catch {
-      if (expectAnswer && status === 200 && json) throw new Pushback('network')
+      return write(body)
+    }
+  }
+  let data
+  if (inspected.length) {
+    try {
+      data = JSON.parse(inspected)
+    } catch {
+      if (expectAnswer && status === 200 && json && !encoded) throw new Pushback('network')
     }
   }
   if (data) {
+    const input = extractInputTokens(data)
+    if (input !== undefined) replay.input?.(input)
     const usage = extractUsage(data)
     if (usage) replay.usage?.(usage)
     if (replay.report) {
@@ -267,14 +303,28 @@ async function transfer(response, write, expectAnswer, replay) {
       if (report) replay.report(report)
     }
   }
+  const limit =
+    sessionLimit(data) ??
+    (status >= 400 && /^text\/event-stream\b/i.test(type)
+      ? eventSessionLimit(inspected, replay.input)
+      : undefined)
+  if (limit) {
+    replay.code = limit.code
+    replay.failure?.(limit.code, undefined, limit.reportedTurns)
+    await write(body)
+    if (status >= 200 && status < 300) return 'UPSTREAM ERR'
+    return
+  }
   // Some gateways return a bare error code with HTTP 200. Match only exact
   // codes there, never words inside a successful answer.
-  const bare = expectAnswer && !data && body.length < 128 ? body.toString('utf8').trim() : ''
+  const bare = expectAnswer && !data && inspected.length < 128 ? inspected.toString('utf8').trim() : ''
   const bareCode = /^(gateway_queue_full|rate_limit_exceeded)$/i.test(bare) ? bare : undefined
   const error =
     data?.error ??
     data?.response?.error ??
-    (status >= 400 ? (data ?? body.toString('utf8')) : { code: data?.code ?? bareCode, type: data?.type })
+    (status >= 400
+      ? (data ?? inspected.toString('utf8'))
+      : { code: data?.code ?? bareCode, type: data?.type })
   const compat =
     status === 400 || status === 422 || (status === 200 && (data?.error || data?.response?.error))
       ? compatibilityError(error)
@@ -366,7 +416,7 @@ export async function relay(
     const responses = route === '/v1/responses'
     if (standalone) retry.maxAttempts = 1
     const delivery = profile?.mode !== 'turnsafe' && (expectAnswer || ['GET', 'HEAD'].includes(req.method))
-    const needsHistory = expectAnswer && profile && profile.mode !== 'relaydesk'
+    const needsHistory = (expectAnswer || standalone) && profile && profile.mode !== 'relaydesk'
     const { model, stream, parsed } = metadata(body, req, needsHistory)
     const selectedModel = typeof model === 'string' && model ? model : provider.model
     if (selectedModel) call.model(selectedModel)
@@ -385,9 +435,17 @@ export async function relay(
         call,
         keyId,
         model: selectedModel || '',
-        responses,
+        responses: responses || standalone,
+        compaction: standalone,
+        wire: body,
         maxBodyBytes: retry.maxBodyBytes,
       })
+      if (session.blocked)
+        throw new RelayError(
+          413,
+          'Protected input exceeds the TurnSafe token limit. Shorten the request or start a new context.',
+          'input_token_limit_exceeded'
+        )
       if (session.prepared !== parsed) {
         body = Buffer.from(JSON.stringify(session.prepared))
         if (body.length > retry.maxBodyBytes)
@@ -421,6 +479,20 @@ export async function relay(
     }
     const until = Math.min(end, retry.maxWaitMs ? performance.now() + retry.maxWaitMs : Infinity)
     if (retry.maxWaitMs) deadline = setTimeout(() => first.abort(), retry.maxWaitMs)
+    async function archive() {
+      try {
+        await session?.saveArchive?.()
+      } catch {
+        throw new RelayError(
+          507,
+          'Could not save folded history. Check free space and data directory permissions.',
+          'fold_archive_unavailable'
+        )
+      }
+    }
+    // Finish persistence before sending a heartbeat or opening an upstream
+    // connection. A transient retry reuses the exact bytes and saved archive.
+    if (session) await archive()
     if (stream && expectAnswer && retry.heartbeatMs) {
       heartbeat = setInterval(() => {
         if (waiting.aborted || res.destroyed || res.writableNeedDrain) return
@@ -454,7 +526,8 @@ export async function relay(
         return true
       }
       replay.usage = detail => call.usage?.(detail)
-      replay.failure = (code, reason) => call.providerError?.(code, reason)
+      replay.input = count => call.reportedInputTokens?.(count)
+      replay.failure = (code, reason, turns) => call.providerError?.(code, reason, turns)
       replay.terminal = event => call.terminal?.(event)
       if (responses || standalone) replay.report = report => call.providerReport?.(report)
       try {
@@ -526,7 +599,10 @@ export async function relay(
         if (delay === undefined && !replay(rejection.reason)) throw rejection
         if (delay >= until - performance.now() || delay > 2147483647) throw rejection
         upstream?.destroy()
-        if (replacement) body = replacement
+        if (replacement) {
+          await archive()
+          body = replacement
+        }
         call.retry(rejection.reason, delay, causes[rejection.reason])
         if (delay) await sleep(delay, undefined, { signal: waiting })
       } finally {

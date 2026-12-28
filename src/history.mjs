@@ -3,8 +3,11 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { atomicWrite, privateRead, check } from './storage.mjs'
 import { reasoningCounts } from './reasoning.mjs'
+import { inputTokenLimit, planInputBudget } from './input-budget.cjs'
+import { saveFoldArchive } from './fold-archive.cjs'
 import {
   getTurnList,
+  historyShape,
   providerTurnCount,
   foldExcessModelTurns,
   readRequestKey,
@@ -25,9 +28,10 @@ const numericFields = [
 ]
 const maxEntries = 1000
 
-// A single owner for all local counters. Persist no provider credentials,
-// prompts, request bodies, raw session identifiers or actual history.
-export function historyStore(dir, { capacity = maxEntries, warn = console.warn } = {}) {
+// sessions.json contains only counters and fingerprints. Any evicted quotes
+// are stored separately, and only when a request is about to be sent.
+export function historyStore(dir, { capacity = maxEntries, warn = console.warn, maxInputTokens } = {}) {
+  const defaultLimit = inputTokenLimit(maxInputTokens)
   const file = join(dir, 'sessions.json')
   const rows = new Map()
   let timer,
@@ -78,20 +82,25 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn }
     model = '',
     responses = 'input' in body,
     maxBodyBytes = Infinity,
+    wire,
+    compaction = false,
   }) {
     const scope = fingerprint([provider.id, provider.account, profile.id])
     const raw = readRequestKey(body, headers) || synthesizeSessionKey(body)
-    const sid = safeSessionKey(raw) ? fingerprint([scope, keyId, raw]) : null
+    const sid = !compaction && safeSessionKey(raw) ? fingerprint([scope, keyId, raw]) : null
     const incremental = Boolean(body.previous_response_id || body.conversation)
     const input = getTurnList(body)
     const before = providerTurnCount(input)
     const rate = (provider.rates || []).find(row => row.model === model)
-    const originalEstimate = Math.ceil(Buffer.byteLength(JSON.stringify(body), 'utf8') / 4)
+    const originalBytes = wire?.length ?? Buffer.byteLength(JSON.stringify(body), 'utf8')
+    const originalEstimate = Math.ceil(originalBytes / 4)
     const original = responses ? reasoningCounts(body) : null
-    const trigger = responses && input.at(-1)?.type === 'compaction_trigger'
+    const trigger = compaction || (responses && input.at(-1)?.type === 'compaction_trigger')
     const passthrough = incremental || trigger
+    const standalone = !passthrough && profile.standaloneFolding === true && profile.foldStyle === 'lossless'
+    const style = standalone ? 'standalone' : profile.foldStyle
     const policy =
-      responses && profile.foldStyle !== 'compact' ? (profile.reasoningPolicy ?? 'auto') : 'summaries'
+      responses && !standalone && style !== 'compact' ? (profile.reasoningPolicy ?? 'auto') : 'summaries'
     // A client-supplied context_management (even null) always takes priority.
     // No extra provider call, no change to storage or conversation identity.
     const inject =
@@ -103,7 +112,7 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn }
     function prepare(budget, selection, native, rejectedIndex) {
       const plan = passthrough
         ? { body, providerTurns: before, folded: 0 }
-        : foldExcessModelTurns(body, budget, 70, profile.foldStyle, selection, rejectedIndex)
+        : foldExcessModelTurns(body, budget, 70, style, selection, rejectedIndex)
       if (native)
         plan.body = {
           ...plan.body,
@@ -113,22 +122,29 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn }
       plan.target ??= budget
       return plan
     }
-    let folded = prepare(profile.keepTurns, policy, inject)
+    // Keep the full fold for corrections. Fit before byte-limit fallbacks so
+    // evicting an old quote can save an otherwise intact reasoning item.
+    const limit = profile.maxInputTokens ?? defaultLimit
+    const fit = plan => planInputBudget(plan.body, limit, plan.body === body ? wire : undefined)
+    const size = plan =>
+      plan.body === body ? originalBytes : Buffer.byteLength(JSON.stringify(plan.body), 'utf8')
     const fallbacks = []
-    const size = plan => Buffer.byteLength(JSON.stringify(plan.body), 'utf8')
-    let length = size(folded)
-    // Markup can push a request just over the gateway's body limit. Keep
-    // the old, smaller representation available before making any attempt.
-    if (length > maxBodyBytes && folded.native) {
+    let folded = prepare(profile.keepTurns, policy, inject)
+    let fitted = fit(folded)
+    let length = size(fitted)
+    if (folded.native && (length > maxBodyBytes || fitted.budget.blocked)) {
       folded = prepare(profile.keepTurns, policy, false)
-      length = size(folded)
+      fitted = fit(folded)
+      length = size(fitted)
       fallbacks.push('threshold-size')
     }
-    if (length > maxBodyBytes && folded.preservedIndices?.size) {
+    if (!fitted.budget.blocked && length > maxBodyBytes && folded.preservedIndices?.size) {
       const next = prepare(folded.target, 'summaries', folded.native)
-      const bytes = size(next)
-      if (bytes < length) {
+      const candidate = fit(next)
+      const bytes = size(candidate)
+      if (!candidate.budget.blocked && bytes < length) {
         folded = next
+        fitted = candidate
         length = bytes
         fallbacks.push('reasoning-size')
       }
@@ -156,6 +172,9 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn }
         session: sid?.slice(0, 12) ?? null,
         original: before,
         forwarded: folded.providerTurns,
+        structured: historyShape(getTurnList(fitted.body)),
+        budget: { ...fitted.budget },
+        standaloneFolding: standalone,
         folded: folded.folded,
         keepTurns: profile.keepTurns,
         effectiveKeepTurns: folded.target,
@@ -168,7 +187,7 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn }
           reasoning: {
             policy: passthrough ? 'unchanged' : policy,
             received: original.encrypted,
-            kept: reasoningCounts(folded.body).encrypted,
+            kept: reasoningCounts(fitted.body).encrypted,
             olderKept: folded.preservedIndices?.size ?? 0,
             olderSummaries: folded.olderSummaries ?? 0,
             checkpoints: original.checkpoints,
@@ -185,16 +204,22 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn }
         reason,
       })
     const initialReason = () =>
-      incremental
-        ? 'incremental'
-        : trigger
-          ? 'compaction trigger'
-          : folded.folded
-            ? profile.foldStyle
-            : 'unchanged'
+      incremental ? 'incremental' : trigger ? 'compaction trigger' : folded.folded ? style : 'unchanged'
     record(initialReason())
     return {
-      prepared: folded.body,
+      prepared: fitted.body,
+      blocked: fitted.budget.blocked,
+      async saveArchive() {
+        if (!fitted.records.length) return
+        try {
+          await saveFoldArchive(dir, JSON.stringify([scope, keyId, sid]), fitted.field, fitted.records)
+          fitted.records = []
+          call.archived?.(true)
+        } catch (error) {
+          call.archived?.(false)
+          throw error
+        }
+      },
       // Rebuild from this request's original input. Keep the tail, identifiers
       // and any client-managed settings intact. Never retry a changed payload
       // under the same idempotency key or outside the delivery attempt budget.
@@ -210,8 +235,11 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn }
           // identifies an older record, leave every other opaque item alone.
           if (fallbacks.some(s => s.startsWith('reasoning-'))) return
           if (index !== undefined) {
-            if (!folded.preservedIndices.has(index)) return
-            next = prepare(folded.target, 'auto', folded.native, index)
+            // The provider indexes the fitted list. The adapter indexes the
+            // untrimmed fold. Retained items keep their object identity.
+            const originalIndex = folded.body.input.indexOf(fitted.body.input[index])
+            if (!folded.preservedIndices.has(originalIndex)) return
+            next = prepare(folded.target, 'auto', folded.native, originalIndex)
             fallback = 'reasoning-item'
           } else {
             next = prepare(folded.target, 'summaries', folded.native)
@@ -222,10 +250,14 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn }
           next = prepare(smaller, 'summaries', folded.native)
           if (!next.folded || next.providerTurns >= folded.providerTurns) return
         } else return
-        const bytes = Buffer.from(JSON.stringify(next.body))
+        const candidate = fit(next)
+        if (candidate.budget.blocked) return
+        const bytes = Buffer.from(JSON.stringify(candidate.body))
         if (
           bytes.length > maxBodyBytes ||
-          (cause === 'context' && bytes.length >= previousBytes.length) ||
+          (cause === 'context' &&
+            (bytes.length >= previousBytes.length ||
+              candidate.budget.estimatedInputTokens >= fitted.budget.estimatedInputTokens)) ||
           bytes.equals(previousBytes) ||
           !accept(bytes.length)
         )
@@ -236,6 +268,7 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn }
           foldCount++
         }
         folded = next
+        fitted = candidate
         row.corrections++
         const nextEstimate = Math.ceil(bytes.length / 4)
         forwardedEstimate = nextEstimate

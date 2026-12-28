@@ -4,13 +4,15 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
 import { pathToFileURL } from 'node:url'
+import pkg from '../package.json' with { type: 'json' }
 import { openRegistry } from './registry.mjs'
 import { acquireWriter, adminSecret, check, defaultDir, ensureDir, int } from './storage.mjs'
 import { choosePort, parsePort } from './ports.mjs'
 import { createGateway } from './server.mjs'
+import { inputTokenLimit } from './input-budget.cjs'
 import { readBackup, readPassword } from './vault.mjs'
 
-const help = `TurnSafe Gateway · Node 24+
+const help = `TurnSafe Gateway v${pkg.version} · Node 24+
   npm start                        Start on the saved port, initially 20570
   npm start -- --port 20571         Bind and remember a new preferred port
   npm run portal                    Print the private portal link
@@ -32,6 +34,8 @@ Options
   --help                            Print these options
 
 Environment overrides include GATEWAY_DATA_DIR, GATEWAY_PORT and GATEWAY_HEADLESS=1.
+TURNSAFE_MAX_INPUT_TOKENS sets the TurnSafe default (1–240000, normally 230000).
+Older folded items removed to fit are saved as private plaintext in fold-archive/.
 Use --data-dir with all commands if your instance uses a custom directory.`
 
 function portalLink(port, key) {
@@ -181,6 +185,7 @@ export async function main(args = process.argv.slice(2), io = process) {
     return
   }
   const limits = {
+    maxInputTokens: inputTokenLimit(process.env.TURNSAFE_MAX_INPUT_TOKENS),
     maxInflight: int(Number(v['max-inflight'] ?? 32), 'Maximum concurrent requests', 1, 512),
     perProvider: int(Number(v['per-provider'] ?? 12), 'Per-provider requests', 1, 512),
     maxBuffered: int(Number(v['max-buffer-mib'] ?? 256), 'Request buffer MiB', 1, 4096) * 1024 * 1024,
@@ -208,10 +213,12 @@ export async function main(args = process.argv.slice(2), io = process) {
   })
   const base = 'http://127.0.0.1:' + port
   print('\nTurnSafe Gateway · listening on ' + base)
+  print('  Version   ' + pkg.version)
   print('  API       ' + base + '/v1')
   print('  Portal    ' + base + '/portal')
   print('  Data      ' + dir)
-  if (port !== preferred) print('  Port ' + port + ' is saved. Update your client base URL to ' + base + '/v1.')
+  if (port !== preferred)
+    print('  Port ' + port + ' is saved. Update your client base URL to ' + base + '/v1.')
   if (io.stdout.isTTY && !headless) {
     print('\nPrivate dashboard link · keep this link private')
     print(portalLink(port, secret))

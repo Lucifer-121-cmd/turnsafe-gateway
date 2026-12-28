@@ -89,12 +89,56 @@ Both engines are in-process modules. Only the coordinator makes inference attemp
 
 **Delivery.** Profiles default to three total attempts, including the first, and 900 seconds overall. Set attempts to 1 to disable all replays. The gateway respects `Retry-After`, preserves a supplied `Idempotency-Key` on identical attempts and never repeats a request after releasing output. An upstream can still accept or bill work before a connection fails. Additional write routes are single-attempt. An SSE heartbeat may commit HTTP 200 before the answer. Check the terminal event and Activity for the final outcome. Incomplete responses and interruptions are tracked separately.
 
-**History.** TurnSafe uses a local budget of 80 native turns by default. It counts assistant messages and tool calls, keeps a recent native tail and preserves linked call/result groups. The final count can exceed a small target when a group must stay intact. Older supported content is labeled and represented as user-role history. This changes attribution and may affect model behavior. Instructions encountered in quoted content remain untrusted. System and developer messages retain their order.
+**History.** TurnSafe checks each full request, including a resumed chat. Each assistant reply or tool call counts as one turn. **Start folding after (turns)** defaults to 80 and accepts 4–10,000. With that default, 80 turns stay unchanged and folding starts at 81. Older supported content is labeled and represented as user-role history. This changes attribution and may affect model behavior. Instructions encountered in quoted content remain untrusted. System and developer messages retain their order.
 
 - **Preserve text** keeps long string replies, text parts, tool arguments, results and supported references. It does not guarantee byte-for-byte equivalence, a smaller token count or full media fidelity. Opaque reasoning, inline files without a usable reference and unsupported audio can have omission markers.
+- **[Standalone TurnSafe](#standalone-turnsafe)** uses the original proxy’s window calculation for reasoning and tool lists. It can keep fewer recent replies and calls in their original format.
 - **Compact** truncates older material and may discard information. On a structured `context_length_exceeded` error, it can try a smaller compact representation within the same budget, only when the payload shrinks and no idempotency key is present.
 - The gateway leaves provider session identifiers intact. It passes through hard session, quota and authorization errors. Incremental requests with `previous_response_id` or `conversation` keep their original history. No proxy can reconstruct content already omitted by a client.
 - Local session counters use fingerprints scoped by provider, account revision, profile and local key ID. Without a conversation ID, the first available user message is a best-effort grouping hint. Similar openings can share a row. These counters are local observations, independent of provider billing.
+
+### Input token limit
+
+A turn count measures the shape of history. A token estimate measures its size. A single tool output can be larger than hundreds of short turns. Both checks run on the first request of a resumed conversation.
+
+In **Profiles → Edit**, choose **TurnSafe** or **Combined** and set **Maximum input tokens**. A blank field inherits `TURNSAFE_MAX_INPUT_TOKENS` from the launch environment, normally **230,000**. The range is 1 to **240,000** whole tokens. The environment setting also applies without `--turnsafe-env`. Restart after changing the environment. Profile edits apply to the next request. A 230,000 estimate leaves 20,000 tokens of nominal headroom against a 250,000 input ceiling. Allow extra space for output if your model shares one context window.
+
+1. The gateway assembles the request, including instructions, native history, folded quotes, tool definitions, provider state and any compaction setting. It estimates the complete serialized JSON, charging extra for message and tool framing. Short ASCII words use the larger estimate from two small [word tables](../src/word-ranks.json). It counts punctuation, identifiers, numbers, spaces and UTF-8 text separately. The cap is strict on this estimate. It may remove quotes early or miss provider-specific token costs. Hidden instructions, remote media and server-held history cannot be measured locally.
+2. If necessary, TurnSafe removes the oldest complete groups of folded quotes. It preserves the newest native turns, latest user request, instructions, schemas and linked calls with results. A notice replaces the first removed item and gives the total removed. The gateway checks the result again, including the notice. It never summarizes retained content to meet the token cap. Compact mode can already have shortened its own transcript before this check.
+3. The gateway saves the selected quotes [privately on disk](#private-fold-archives) before forwarding. If protected content plus any required notice cannot fit, the gateway returns **HTTP 413** (`input_token_limit_exceeded`). Reduce the prompt or schemas, or compact the history in the client. If the copy cannot be saved or verified, **HTTP 507** (`fold_archive_unavailable`) means you should check free space and directory permissions. Neither error sends that attempt. Earlier attempts may have reached the provider. After a streaming heartbeat, check the terminal error event.
+4. Unchanged retries reuse the same bytes. Each changed retry gets its own size check. A context-length retry must reduce both bytes and estimated tokens. The gateway can omit its optional compaction field if necessary. Client-supplied compaction settings stay intact.
+
+This applies to Responses and Chat Completions. Incremental requests, a final `compaction_trigger` and the dedicated `/v1/responses/compact` endpoint keep their original bytes when they fit. They have no locally folded quotes to remove. **RelayDesk alone**, model catalogs and explicitly enabled extra routes skip this check.
+
+Open **Activity → Request details → History → Input token budget**. **Original input estimate** is measured after folding, before removing quotes. **Prepared input estimate** includes the notice if one was needed. At 85% of the cap (195,500 by default), Activity shows a warning. **Older items omitted** counts folded messages, so a tool pair can count as two and a Compact transcript can count as one. Exact text comparisons happen before removal. A percentage describes the checked text, not model recall.
+
+**Provider-reported input** shows the last attempt's `usage.input_tokens` or `usage.prompt_tokens` when visible in a supported JSON or event stream response. Missing usage remains unknown. Large or unsupported response encodings may skip inspection. The **Billing input estimate** still uses the separate byte-based cost calculation. It can differ from the conservative size check. Authenticated `/stats` exposes `config.maxInputTokens`, `activity[].history.budget` and `activity[].reportedInputTokens`. The attempt timeline keeps numeric snapshots across retries. Start with `--log` to persist this activity.
+
+[View a sample budget report](input-budget.png) from the simulated provider. The provider reports a fixed test value. The example uses a deliberately small profile cap to trigger the warning.
+
+### Private fold archives
+
+Only omitted quotes go into `fold-archive/` under the data directory (default `~/.unified-gateway`). **These files are plaintext**, including when the keyring protects the provider registry. Treat them like the original conversation. Tool output may contain secrets or untrusted instructions. The gateway never automatically reads these quotes back into a prompt. Your client can still submit its original history on a later request.
+
+To recover a quote locally, open a manifest at `fold-archive/<scope>/<digest>.json`. The scope groups requests by provider account, profile, client key ID and local session fingerprint. Missing or shared session IDs can group several chats. Read each sibling `chunks/<hash>.json` listed in `chunks` in order. Concatenate those arrays and compare their length with `count`. Each record has the zero-based `index` in the pre-removal `input` or `messages` list and the exact folded `item`. The SHA-256 filenames cover the bytes including the final newline. Review the data privately before reusing any text.
+
+There is no automatic expiry. Chunks can be shared by multiple manifests. An interrupted save may leave unreferenced chunks. To clear an archive, stop the gateway and remove the entire chosen scope directory after saving any needed material. Registry backups and restores exclude archives.
+
+### Standalone TurnSafe
+
+The **1.3.1-rc.4** trial includes a per-profile setting. To leave a working proxy and its clients alone, start this build with a [separate port and data directory](#migration-and-rollback). Confirm the version in the dashboard, add the provider there and connect only your test client to the trial URL and local key.
+
+1. Open **Profiles → Edit** on the profile your test key uses. Choose **TurnSafe** or **Combined**.
+2. Set **Start folding after (turns)** to **80**. Choose **Older history → Standalone TurnSafe** and enter **230000** in **Maximum input tokens** to pin the limit. Leave the provider compaction threshold at **0** to avoid adding a compaction request setting. Click **Save profile**.
+3. Open **Activity → Request details → History** after a request with more than 80 turns. For a folded request, compare the turn count and **Recent window used**. To switch back, restore your previous **Older history** choice and save. Selecting **Preserve text** brings back your saved reasoning policy.
+
+Once folding starts, each reasoning item and MCP tool list takes one place in the recent window alongside replies and calls. A tool result stays with its call and takes no extra place. For example, **123 → 37 turns** can mean 37 replies or calls plus 43 reasoning items filled 80 places. The exact split depends on the input. Linked calls and results, protected records and a minimum of four recent replies or calls can move the boundary.
+
+Recent encrypted reasoning stays intact. For folded reasoning, the gateway quotes a readable summary when supplied. If the encrypted item has no readable summary, the gateway marks it as omitted. The original chat stays unchanged. **Preserve text → Summaries** handles older encrypted data similarly but counts only replies and calls toward its window. RelayDesk alone skips folding. The gateway preserves session identifiers and cannot reset a provider’s session counter.
+
+When resuming, the first full history is checked immediately. A new chat with no replies or calls has zero counted turns. An incremental request using `previous_response_id` or `conversation` retains its supplied history and still gets a size check. A provider can hold more history than the gateway sees. In the original standalone, session handling and reactions to provider refusals are separate from the initial fold. See [what matched and where the implementations differ](../VERIFICATION.md#standalone-comparison).
+
+See the [profile setting](standalone-settings.png), [120 → 40 example with 40 reasoning items](standalone-history.png) and [separate provider limit notice](standalone-limit.png). These examples use a synthetic provider.
 
 ### Encrypted reasoning in Responses
 
@@ -104,7 +148,7 @@ For **TurnSafe** and **Combined**, open **Profiles → Edit → Older history �
 | --- | --- |
 | **Auto** (default) | Keep encrypted reasoning items in their original positions, including their IDs and summaries. Quote only the older replies, tool activity and other eligible items. Usually 80 recent turns stay unchanged. |
 | **Stable** | Keep the same encrypted items. Move the fold boundary less often. For example, at 81 through 88 simple turns the same eight older turns are quoted and 73 through 80 stay unchanged. At 89, the first 16 are quoted. This helps keep earlier inputs consistent as a conversation grows. |
-| **Summaries** | Use the previous behavior for incompatible providers. In older history, quote any readable summary or mark its absence. Keep recent encrypted items intact. |
+| **Summaries** | In older history, quote any readable summary or mark its absence. Keep recent encrypted items intact. |
 
 The gateway passes encrypted reasoning through as opaque protocol items. It never decrypts them, saves them for later requests, or adds them to a text transcript. It leaves the client's `include`, `store`, reasoning preferences and session identifiers alone. The client must supply the items on each full-history request. Larger requests can take longer and increase estimated token counts. A provider may discard items if earlier input changed, even when it accepts the request. No preservation policy can recover information removed during client compaction.
 
@@ -127,6 +171,16 @@ No background compaction request is made. The client must use the returned windo
 
 ![Activity showing the outcome and number of attempts for each sample request](activity.png)
 
+### Download logs
+
+1. Run your test and open **Activity** before restarting the gateway. The table holds up to 250 finished requests plus active ones. Narrow it by provider, time or outcome. Keep successful calls in view if they help explain a failure.
+2. Choose **Freeze** to hold the table while traffic continues. Active calls in a frozen view stay unfinished in the file. Choose **Resume** to capture their final outcomes.
+3. Click **Download logs**. The browser saves `turnsafe-activity-<UTC timestamp>.json` with the visible rows in table order. No rows means the button is disabled. There is no upload and `--log` is optional.
+
+The report includes the gateway version, timestamps, request outcomes, recognized errors, attempt status and delays, history counts, input estimates, archive counts and available provider usage. Provider, profile, model and session labels are consistent within a file. It excludes original names, IDs, API keys, addresses, headers, search text, prompts, tool data, replies, reasoning content and raw errors. Review the file before sharing. Include which test you ran and what you expected.
+
+**Export recent JSONL** below the table downloads all recently finished requests with names and model IDs, regardless of filters or Freeze. Both downloads use in-memory activity. Neither reads previous runs from disk.
+
 ### Reading History
 
 In **Activity → Request details**, expand **History** below **Estimated cost**. When usage is unavailable, History follows the last available field. This row appears for requests processed by TurnSafe, including Combined mode. Click it or use Enter or Space. The drawer stays expanded as results arrive.
@@ -134,7 +188,8 @@ In **Activity → Request details**, expand **History** below **Estimated cost**
 See the [collapsed row](history-collapsed.png) and [expanded report](history-folded.png) from the local test provider. The two examples use synthetic data and sample prices.
 
 - **7 → 7 turns** means all seven stayed in their original format. A first request may show **0 → 0** because user messages do not count as model turns. Incremental requests can refer to history the gateway never sees.
-- **189 → 80 turns** means 109 older turns changed format. TurnSafe checks each incoming history independently. With an 80-turn window, a typical request at 81 turns folds one, at 82 it folds two, and at 161 it folds 81. The equivalent number of windows is only a size comparison. Linked tool calls and results can move the boundary.
+- **189 → 80 turns** means 109 older turns changed format. With **Preserve text → Auto** and an 80-turn window, a typical request at 81 turns folds one, at 82 it folds two, and at 161 it folds 81. The equivalent number of windows is only a size comparison. Linked tool calls and results can move the boundary.
+- **Provider turn limit** appears separately in Request details. For example, a provider can report **105 turns** while TurnSafe shows **123 → 37** locally. A provider may count different items or keep its own history. The gateway displays a number only when it recognizes a clear count in a structured `session_turn_limit_exceeded` error. Diagnostics omit the raw error message. Hard turn and request limits pass through without a retry.
 - **Session requests folded** counts requests where TurnSafe converted items, once per incoming request, including those that later failed. Repeated history can appear in many requests. Retries inside the gateway do not add to the count. The detail view captures the session count at the time of processing. Older gateway versions can only show the latest available session count.
 - **Items converted** includes tool results and reasoning records. A reply with tool calls can also contain multiple turns in one item. The turn count includes assistant replies and tool calls only.
 - **Text parts kept exactly** checks nonempty supported reply text, tool argument strings, custom tool input strings and result text in the converted items. It ignores added labels. It cannot measure the model’s understanding, missing client history, metadata, media fidelity or encrypted reasoning. Compact mode reports detected truncation instead. These checks add counters only to request diagnostics. The optional activity log and export contain no new message contents.
@@ -147,7 +202,7 @@ Gateway token estimates describe the request body. **No context limit set** mean
 
 | Route                                          | Access and purpose                                                                                  |
 | ---------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `GET /health` or `/healthz`                    | Local liveness and pause state. No provider request.                                                |
+| `GET /health` or `/healthz`                    | Running gateway version, local liveness and pause state. No provider request.                       |
 | `GET /v1/models`                               | Client key. Fetch the selected provider’s model list.                                               |
 | `POST /v1/responses` or `/v1/chat/completions` | Client key. Supported inference modes.                                                              |
 | `POST /v1/responses/compact` | Client key. Enable Responses and the dedicated standalone compaction option. Sent once without local folding. |
@@ -167,12 +222,13 @@ Default folder — `~/.unified-gateway`. Override it with `GATEWAY_DATA_DIR` or 
 | `portal.key`     | Local administrator key. The private link carries it in a URL fragment removed on page load. The portal uses an expiring local cookie.                                                                 |
 | `sessions.json`  | Bounded local counters only. Changes are batched and flushed on shutdown.                                                                                                                              |
 | `usage.json` | Daily token counts and cost estimates. Batched writes flush on shutdown. |
+| `fold-archive/` | [Private plaintext copies](#private-fold-archives) of quotes removed to fit the estimated input limit. No automatic expiry. |
 | `activity.jsonl` | Optional redacted request log enabled by `--log`. Rotate externally.                                                                                                                                   |
 | `gateway.lock`   | Exclusive writer marker. After an abnormal exit, check that its recorded PID is gone before removing a stale marker.                                                                                   |
 
 Requests are bounded to 32 MiB each, 32 simultaneous calls overall, 12 per provider and a 256 MiB aggregate request-buffer allowance by default. Parsing, stream frames and upstream responses require additional memory. Adjust concurrency with `--max-inflight`, `--per-provider` and `--max-buffer-mib`. Separate timers cover upload, connection, response headers, idle waiting and the full request. Use `npm start -- --help` to list options.
 
-The activity window keeps 250 finished calls in memory and resets on restart. The export contains that full window. Logs omit prompts, raw session IDs, headers, query strings and upstream error bodies. Provider labels, profile names and model IDs are visible. Keep them free of private data.
+The activity window resets on restart. [Download logs](#download-logs) before stopping. The optional `activity.jsonl` disk log and the full JSONL export include provider labels, profile names and model IDs. Keep these names free of private data.
 
 ## Migration and rollback
 
@@ -195,23 +251,26 @@ Imported providers get RelayDesk profiles and pinned keys. The importer keeps re
 
 **TurnSafe environment profile.** To expose a read-only environment connection, supply `TURNSAFE_API_KEY`, `TURNSAFE_UPSTREAM_API_KEY` and `TURNSAFE_UPSTREAM` in the launch environment and run `npm start -- --turnsafe-env`. The legacy upstream key alias `XINGCHI_API_KEY` is accepted. The API root must be explicit and the local key must contain at least 24 printable, non-space ASCII characters. The environment connection honors `TURNSAFE_KEEP_TURNS` and `TURNSAFE_FOLD_STYLE`. It never writes those credentials to the new registry. For an editable connection, add a managed provider in the dashboard instead. Legacy session state and the optional third-party bundle gate remain separate.
 
-For the environment profile, `TURNSAFE_REASONING_POLICY` accepts `auto`, `stable` and `summaries`. The optional `TURNSAFE_COMPACT_THRESHOLD` defaults to 0. Set `TURNSAFE_NATIVE_COMPACT=1` to allow client requests to the standalone compaction endpoint.
+Set `TURNSAFE_FOLD_STYLE=standalone` for the trial window on the environment profile. To switch back, set `TURNSAFE_FOLD_STYLE=lossless` for Preserve text or `TURNSAFE_FOLD_STYLE=compact` for Compact before restarting. In Preserve text, `TURNSAFE_REASONING_POLICY` accepts `auto`, `stable` and `summaries`. The optional `TURNSAFE_COMPACT_THRESHOLD` defaults to 0. Set `TURNSAFE_NATIVE_COMPACT=1` to allow client requests to the standalone compaction endpoint.
 
-**Rollback.** Stop TurnSafe Gateway, restore the previous client URL and key, and start the original service if needed. No import operation changes an original repository, provider file or client configuration.
+**Rollback.** Stop the trial, restore the previous client URL and key, and start the original service if needed. Version 1.3.0 reads the new saved profile as **Preserve text**. Editing that profile in 1.3.0 clears its Standalone selection, so select it again when returning to the trial. For an environment profile, unset `TURNSAFE_FOLD_STYLE=standalone` or switch to `lossless` before starting 1.3.0.
+
+Versions before 1.3.1-rc.2 do not enforce this input limit. Editing a profile in an older version can clear its saved override. Check the limit again after a downgrade. Existing archives stay on disk.
 
 ## Verify
 
 ```sh
 npm run check
 npm test
+npm run verify:budget
 npm run verify:offline
 npm run verify
 npm run verify:load
 ```
 
-The first three commands need only Node.js. The tests use fake credentials, disposable data and an in-memory HTTP transport. `npm run verify` exercises real loopback sockets, a direct request, a simulated intermediary, two launches and the full TCP test suite. It never invokes a real provider or edits CC Switch.
+The first four commands need only Node.js. The tests use fake credentials, disposable data and an in-memory HTTP transport. `npm run verify:budget` includes an oversized request and checks the exact retained text, linked pairs, private archive, warning and refusal paths. `npm run verify:offline` checks identical delivery and archive deduplication directly and through a simulated intermediary. `npm run verify` repeats the launch and intermediary checks over loopback sockets and runs the full TCP test suite. It never invokes a real provider or edits CC Switch.
 
-`npm run verify:load` runs a bounded HTTPS loopback test with a temporary certificate created by OpenSSL. It sends 288 synthetic inference requests in batches of eight to a local fixture. It makes no live model calls. See [verification results](../VERIFICATION.md) for the test scope and limits.
+`npm run verify:load` runs an HTTPS loopback test with a temporary certificate created by OpenSSL. It sends 288 synthetic inference requests in batches of eight, split equally between Auto and Standalone TurnSafe profiles. It makes no live model calls. See [verification results](../VERIFICATION.md) for the test scope and limits.
 
 Optional UI checks run with an existing local installation of the named tool. Set `JSDOM_PATH` to a jsdom package directory and run `npm run verify:dom`. For actual Chromium, set `PLAYWRIGHT_PATH` to a Playwright package directory and optionally `CHROMIUM_PATH` to a browser executable, then run `npm run verify:browser`. Set `GATEWAY_SCREENSHOTS` to a private output directory to capture the test pages. The gateway itself needs none of these packages.
 

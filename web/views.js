@@ -7,6 +7,8 @@ import {
   empty,
   modes,
   providerForm,
+  foldNames,
+  inputLimit,
   reasoningModes,
   clock,
   duration,
@@ -47,7 +49,7 @@ export function pageActions(page, config) {
       : add
   if (page === 'keys') return config.profiles.length ? btn('add-key', 'New key', 'plus', '', 'primary') : add
   if (page === 'activity')
-    return `<a class="btn" href="/portal/activity.log" download>${icon('download')} Export recent</a>`
+    return `<button type="button" class="btn primary" data-do="download-logs" aria-describedby="log-help" disabled>${icon('download')}Download logs</button>`
   return ''
 }
 
@@ -56,7 +58,7 @@ export function overview(config) {
     return `<div class="hero welcome">${art}
     <div><p class="eyebrow">First connection</p><h2>Add a provider</h2>
       <p>Choose an API and how to handle its traffic. We’ll create a local key for your first client.</p></div>
-    </div>${providerForm(config.revision, null, true, config.reasoningControls)}`
+    </div>${providerForm(config.revision, null, true, config.reasoningControls, config.tokenBudgetSupported)}`
   const { provider, profile } = selected(config)
   const ready = !!provider?.enabled
   return `<div class="hero">${art}<div><p class="eyebrow">${ready ? 'Active profile' : profile ? 'Provider disabled' : 'No active profile'}</p>
@@ -198,7 +200,9 @@ export function filters(config) {
       <select aria-label="Time range" id="time-filter"><option value="0">All recent</option><option value="5">Last 5 minutes</option><option value="60">Last hour</option><option value="1440">Last 24 hours</option></select>
       ${btn('hold', 'Freeze', 'player-pause', '', 'subtle')}
     </div><div id="recent"></div></section>
-    <p class="footnote">Up to 250 recent calls and all active calls. Export includes the full recent window. ${config.logging ? 'Local activity logging is on.' : 'Activity clears on restart.'}</p>`
+    <p class="footnote" id="log-help"><strong id="log-count">Waiting for activity</strong> · Download logs saves the visible requests as JSON. Names are replaced with labels. Keys and chat content are excluded.</p>
+    <p class="footnote">Up to 250 finished calls plus active calls. ${config.logging ? 'Local activity logging is on.' : 'Activity clears on restart.'}
+      <a class="text-link" href="/portal/activity.log" download>Export recent JSONL</a> includes names and all recent finished calls.</p>`
 }
 export function sessionRows(config, rows) {
   if (!rows.length)
@@ -258,12 +262,19 @@ export function profiles(config) {
   return `<section class="panel flush">${config.profiles
     .map(p => {
       const provider = byId(config.providers, p.providerId)
+      const style = p.standaloneFolding ? 'standalone' : p.foldStyle
+      const reasoning = p.standaloneFolding
+        ? 'Older reasoning · supplied summaries only'
+        : p.foldStyle === 'compact'
+          ? 'Older reasoning compacted'
+          : 'Encrypted reasoning · ' + reasoningModes[p.reasoningPolicy]
       return `<article class="record"><div class="avatar">${icon('settings-2')}</div>
       <div class="grow"><div class="line"><h3>${esc(p.name)}</h3>${modeBadge(p.mode)}
       ${config.activeId === p.id ? state(provider?.enabled, 'Active', 'Disabled') : ''}</div>
       <p>${esc(provider?.name)} · ${esc(provider?.baseUrl)}</p>
-      <small>${p.maxAttempts} max attempts · ${p.timeoutSec}s timeout · ${p.concurrency ? p.concurrency + ' calls' : 'provider concurrency'}${p.dailyUsd ? ' · $' + p.dailyUsd.toFixed(6) + '/day' : ''}${p.mode === 'relaydesk' ? '' : ' · ' + p.keepTurns + ' native turns · ' + (p.foldStyle === 'compact' ? 'compact' : 'preserve text')}</small>
-      ${p.mode !== 'relaydesk' && provider?.endpoints.includes('responses') && p.reasoningPolicy ? `<small>Responses · ${p.foldStyle === 'compact' ? 'Older reasoning compacted' : 'Encrypted reasoning · ' + esc(reasoningModes[p.reasoningPolicy])}${p.compactThreshold ? ' · Provider compaction at ' + num(p.compactThreshold) + ' tokens' : ''}</small>` : ''}</div>
+      <small>${p.maxAttempts} max attempts · ${p.timeoutSec}s timeout · ${p.concurrency ? p.concurrency + ' calls' : 'provider concurrency'}${p.dailyUsd ? ' · $' + p.dailyUsd.toFixed(6) + '/day' : ''}${p.mode === 'relaydesk' ? '' : ' · Fold after ' + num(p.keepTurns) + ' turns · ' + esc(foldNames[style])}</small>
+      ${p.mode !== 'relaydesk' && config.tokenBudgetSupported ? `<small>Input limit · ${esc(num(inputLimit(config, p)))} tokens${p.maxInputTokens == null ? ' (gateway default)' : ''}</small>` : ''}
+      ${p.mode !== 'relaydesk' && provider?.endpoints.includes('responses') && p.reasoningPolicy ? `<small>Responses · ${esc(reasoning)}${p.compactThreshold ? ' · Provider compaction at ' + num(p.compactThreshold) + ' tokens' : ''}</small>` : ''}</div>
       <div class="buttons">${config.activeId !== p.id && provider?.enabled ? btn('activate', 'Make active', '', p.id) : ''}
         ${p.readOnly ? '<small>Environment</small>' : action('edit-profile', 'Edit', 'edit', p.id) + trash('profile', p)}</div>
     </article>`

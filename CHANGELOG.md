@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.3.1-rc.4 · Activity downloads (unreleased)
+
+- Added **Activity → Download logs** for a filtered JSON snapshot with per-file labels for providers, profiles, models and sessions. Freeze holds the selection. The existing JSONL export remains available separately.
+- Keep provider HTTP status, recognized error codes, reported turn counts and retry causes with each attempt so a later success preserves the earlier failure details.
+- Included the [standalone proxy patch](VERIFICATION.md#standalone-proxy-patch) for the original 0.1.0 source tree.
+
+## 1.3.1-rc.3 · Standalone comparison (unreleased)
+
+- Fixed histories where a later tool call reused a completed call ID and prevented earlier turns from folding. Parallel calls and multiple outputs stay linked. Ambiguous overlaps stay native.
+- Restored the original omission notice for older encrypted reasoning without a summary in Standalone mode. Recent reasoning stays unchanged.
+- Improved estimates for mixed-length labels, numeric columns, punctuation and dense identifiers. Bundled small word tables for two encodings, with no installation step.
+- Added `npm run verify:standalone` to compare the HTTP bodies sent by the original standalone, TurnSafe and Combined. It also checks the default token limit and restores the archived prefix to verify each omitted item.
+
+## 1.3.1-rc.2 · Local trial (unreleased)
+
+- Added an [estimated input limit](docs/guide.md#input-token-limit) to TurnSafe and Combined. It defaults to 230,000 and can be changed by profile or launch environment. RelayDesk-only requests remain byte-preserving.
+- Save the oldest complete groups of folded quotes in a private plaintext archive before omitting them from an oversized request. Include a count in the request. Stop locally if the remaining input cannot fit or storage fails.
+- Protect the latest user request, linked tool calls, structured state and the native tail. Keep matching tool identifiers, interpreter text, custom input, search excerpts and approval decisions in text-preserving folds.
+- Compare preflight estimates, thresholds, archive counts and provider-reported input in Activity. Warn at 85%. Recheck changed retries and preserve the original bytes of unchanged attempts.
+- Added `npm run verify:budget` and oversized direct and simulated intermediary checks using disposable data.
+
+## 1.3.1-rc.1 · Local trial (unreleased)
+
+- Added [Standalone TurnSafe](docs/guide.md#standalone-turnsafe) as an optional history setting for TurnSafe and Combined profiles. Reasoning items and MCP tool lists share the recent window with replies and calls. Older reasoning is quoted from available summaries or marked as omitted. Existing profiles keep their settings.
+- Added separate counts for structured history items and recognized provider turn-limit errors. Activity keeps the reported number when clear and omits the provider’s error text. Hard session limits still pass through without a retry.
+- Added the running version to the dashboard, startup output and health endpoints so you can identify the build serving a request.
+- Kept inline MCP result text when quoting older calls and marked name-only MCP tool lists as limited detail. Older reasoning without a readable summary gets an omission marker in quoted history, including Compact archives.
+- Recognize hard session errors even with conflicting error fields, compressed JSON or an HTTP error carrying event frames. Forward errors beyond the inspection limit once.
+
 ## 1.3.0 · TurnSafe Gateway
 
 The first combined release in the TurnSafe repository brings RelayDesk delivery, TurnSafe history folding, saved providers and a local dashboard together. Versions 1.0 through 1.2 below describe the development builds of Unified Gateway. For the older standalone proxy, see the [legacy branch](https://github.com/Lucifer-121-cmd/turnsafe-gateway/tree/legacy).
