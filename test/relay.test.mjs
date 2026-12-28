@@ -140,6 +140,9 @@ test('does not retry an oversized 429 body before classifying its session error'
   )
   const result = await send('{"model":"fixture","input":"hello"}')
   assert.equal(result.status, 429)
+  // Fetch resolves on headers. Read the full response before waiting for
+  // the relay to finish, even when it exceeds the TCP receive buffer.
+  assert.ok(body.equals(Buffer.from(await result.arrayBuffer())), 'The full 429 body must arrive unchanged')
   assert.equal(requests.length, 1)
   await assertResults(calls, '429 Too Many Requests')
 })
