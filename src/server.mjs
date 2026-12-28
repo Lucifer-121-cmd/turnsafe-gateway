@@ -198,6 +198,7 @@ export function createGateway({
       gatewayVersion: pkg.version,
       standaloneFoldingSupported: true,
       tokenBudgetSupported: true,
+      inputLimitToggleSupported: true,
       defaultMaxInputTokens,
       reasoningControls: true,
       endpoint: endpoint(),
@@ -225,6 +226,7 @@ export function createGateway({
       check(req.method === 'GET', 'Use GET for statistics.', 405)
       const stats = meter.snapshot(route)
       const folding = profile.mode !== 'relaydesk'
+      const inputLimitEnabled = folding && profile.inputLimitEnabled !== false
       const style = profile.standaloneFolding ? 'standalone' : profile.foldStyle
       return send(res, {
         ...stats,
@@ -233,7 +235,8 @@ export function createGateway({
           provider: provider.name,
           profile: profile.name,
           keepTurns: profile.keepTurns,
-          maxInputTokens: folding ? (profile.maxInputTokens ?? defaultMaxInputTokens) : null,
+          inputLimitEnabled,
+          maxInputTokens: inputLimitEnabled ? (profile.maxInputTokens ?? defaultMaxInputTokens) : null,
           foldStyle: folding ? style : 'unchanged',
           reasoningPolicy: !folding
             ? 'unchanged'

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.1-rc.5 · Optional input limit (unreleased)
+
+- Added **Limit input tokens** to TurnSafe and Combined profiles. Existing profiles keep the cap enabled. Turning it off preserves the saved amount and keeps regular turn folding active without token-based archiving.
+- Try an earlier fold if the normal history window exceeds the cap. Keep recent reasoning and linked calls intact. For older encrypted items, use available summaries or omission notices when needed to fit. Stop locally if the protected input still exceeds the cap.
+- Refined the estimate for long and mixed-case strings, and show the estimated contribution of encrypted reasoning in Activity. Downloaded logs include the original estimate when an earlier fold fits the request.
+
 ## 1.3.1-rc.4 · Activity downloads (unreleased)
 
 - Added **Activity → Download logs** for a filtered JSON snapshot with per-file labels for providers, profiles, models and sessions. Freeze holds the selection. The existing JSONL export remains available separately.

@@ -50,12 +50,18 @@ const radio = mode => `<fieldset class="modes">
   <small>Retries may repeat billable work. Change the attempt limit in Profiles.</small>
 </fieldset>`
 
+const inputLimitToggle = (enabled, onboarding = false) => `<div class="options" data-limit-toggle ${onboarding ? 'hidden' : ''}>
+  <label><input type="checkbox" name="inputLimitEnabled" ${enabled ? 'checked' : ''} aria-describedby="limit-help">Limit input tokens</label>
+  <small id="limit-help">${onboarding ? 'New profiles use Preserve text and Stable reasoning for Responses. You can edit these in Profiles. ' : ''}Leave unchecked to fold by turn count alone. Provider limits still apply.</small>
+</div>`
+
 export function providerForm(
   revision,
   p,
   first = false,
   reasoningControls = false,
-  tokenBudgetSupported = false
+  tokenBudgetSupported = false,
+  inputLimitToggleSupported = false
 ) {
   const endpoints = p?.endpoints ?? ['responses', 'chat/completions']
   const rateRows = (p?.rates ?? []).map(rate => rateRow(rate)).join('')
@@ -92,6 +98,7 @@ export function providerForm(
       </div>
       <div class="stack">
       ${p ? '' : radio('relaydesk')}
+      ${!p && inputLimitToggleSupported ? inputLimitToggle(false, true) : ''}
       ${!p && tokenBudgetSupported ? '<small>TurnSafe and Combined can save older folded messages as private plaintext on this computer when input exceeds the profile limit.</small>' : ''}
       <div class="advanced-pair">
         ${field('breakerThreshold', 'Failures before circuit opens', p?.breakerThreshold ?? 5, 'type="number" min="1" max="30" required')}
@@ -136,6 +143,7 @@ export const reasoningHelp = {
 export function profileForm(config, p) {
   const choices = config.providers.filter(row => !row.readOnly)
   const style = p?.standaloneFolding ? 'standalone' : (p?.foldStyle ?? 'lossless')
+  const policy = p ? (p.reasoningPolicy ?? 'auto') : 'stable'
   return `<form class="stack" id="profile-form" data-rev="${config.revision}" data-id="${esc(p?.id)}">
     ${field('name', 'Profile name', p?.name, 'required maxlength="80"')}
     <label>Provider<select name="providerId">${options(choices, p?.providerId)}</select></label>
@@ -154,10 +162,11 @@ export function profileForm(config, p) {
       <label>Start folding after (turns)<input name="keepTurns" value="${esc(p?.keepTurns ?? 80)}" type="number" min="4" max="10000" required aria-describedby="turn-help">
         <small id="turn-help">Each assistant reply or tool call counts once. The gateway checks every full request, including resumed chats.</small>
       </label>
+      ${config.inputLimitToggleSupported ? inputLimitToggle(p ? p.inputLimitEnabled !== false : false) : ''}
       ${
         config.tokenBudgetSupported
-          ? `<label>Maximum input tokens<input name="maxInputTokens" value="${esc(p?.maxInputTokens)}" type="number" min="1" max="240000" step="1" placeholder="${esc(inputLimit(config))}" aria-describedby="budget-help">
-        <small id="budget-help">Enter 1 to 240,000 or leave blank for the gateway default (${esc(num(inputLimit(config)))}). TurnSafe saves older folded items as private plaintext on this computer when needed. It blocks requests that still exceed it.</small>
+          ? `<label data-limit-value>Maximum input tokens<input name="maxInputTokens" value="${esc(p?.maxInputTokens)}" type="number" min="1" max="240000" step="1" placeholder="${esc(inputLimit(config))}" aria-describedby="budget-help">
+        <small id="budget-help">Enter 1 to 240,000 or leave blank for the gateway default (${esc(num(inputLimit(config)))}). TurnSafe may fold earlier and save older quotes as private plaintext on this computer to fit the limit.</small>
       </label>`
           : ''
       }
@@ -175,9 +184,9 @@ export function profileForm(config, p) {
         <label data-reasoning-policy>Encrypted reasoning · Responses
           <select name="reasoningPolicy" aria-describedby="reasoning-help">${options(
             Object.entries(reasoningModes).map(([id, name]) => ({ id, name })),
-            p?.reasoningPolicy ?? 'auto'
+            policy
           )}</select>
-          <small id="reasoning-help">${esc(reasoningHelp[p?.reasoningPolicy ?? 'auto'])}</small>
+          <small id="reasoning-help">${esc(reasoningHelp[policy])}</small>
         </label>
         <details class="native-settings" ${p?.compactThreshold ? 'open' : ''}><summary>Provider compaction · optional</summary>
           ${field('compactThreshold', 'Request compaction at this many tokens', p?.compactThreshold ?? 0, 'type="number" min="0" max="100000000" aria-describedby="compact-help"')}
@@ -265,6 +274,7 @@ function foldReport(history, compact) {
 }
 
 const fallbackHelp = {
+  'reasoning-budget': 'To meet the input limit, TurnSafe used summaries or omission notices for older encrypted reasoning. Recent reasoning stayed intact.',
   'threshold-size': 'TurnSafe skipped the optional compaction setting to fit the request size limit.',
   'threshold-rejected': 'The provider rejected the compaction setting. TurnSafe retried without it.',
   'reasoning-size': 'TurnSafe used available summaries for older reasoning to fit the request size limit.',
@@ -359,7 +369,7 @@ function budgetNotice(budget) {
   if (budget?.archiveFailed)
     return '<p class="notice error">HTTP 507 · TurnSafe could not save the older items. It stopped before sending this attempt. Check free space and data directory permissions.</p>'
   if (budget?.blocked)
-    return '<p class="notice error">HTTP 413 · TurnSafe blocked this request locally because the estimated input exceeds the token limit. Nothing was sent to the provider. Shorten the input and try again.</p>'
+    return `<p class="notice error">HTTP 413 · TurnSafe estimated ${esc(num(budget.estimatedInputTokens))} input tokens against a local limit of ${esc(num(budget.maxInputTokens))}. Nothing was sent to the provider. Shorten the input or review “Limit input tokens” in Profiles.</p>`
   if (budget?.nearLimit)
     return `<p class="notice">${icon('alert-triangle')} Near the input limit. The prepared request uses an estimated ${esc(num(budget.estimatedInputTokens))} of ${esc(num(budget.maxInputTokens))} tokens (at least 85%).</p>`
   return ''
@@ -369,10 +379,14 @@ function budgetDetails(row) {
   const budget = row.history.budget
   if (!budget) return ''
   const entries = [
-    ['Original input estimate', num(budget.originalInputTokens)],
+    [budget.initialInputTokens != null ? 'After adjusting history' : 'Original input estimate', num(budget.originalInputTokens)],
     ['Prepared input estimate', num(budget.estimatedInputTokens)],
-    ['Maximum input tokens', num(budget.maxInputTokens)],
+    ['Maximum input tokens', budget.maxInputTokens === null ? 'Off' : num(budget.maxInputTokens)],
   ]
+  if (budget.initialInputTokens != null)
+    entries.unshift(['Before adjusting history', num(budget.initialInputTokens)])
+  if (budget.encryptedInputTokens)
+    entries.push(['Included for encrypted reasoning', num(budget.encryptedInputTokens)])
   if (Number.isSafeInteger(row.reportedInputTokens) && row.reportedInputTokens >= 0)
     entries.push(['Provider-reported input · last attempt', num(row.reportedInputTokens)])
   entries.push([
@@ -380,6 +394,8 @@ function budgetDetails(row) {
     num(budget.evictedItems),
   ])
   return `<div class="fold-report"><strong>Input token budget</strong>${facts(entries)}
+    ${budget.maxInputTokens === null ? '<small>The local cap is off. Estimates are for comparison only.</small>' : ''}
+    ${budget.encryptedInputTokens ? '<small>The estimate includes encoded reasoning. Providers can count it differently.</small>' : ''}
     ${budget.evictedItems && !budget.blocked && budget.archiveSaved !== false ? '<small>TurnSafe saved the omitted items locally as private plaintext. It does not add them back automatically. Text checks run before archiving.</small>' : ''}</div>`
 }
 
@@ -459,17 +475,20 @@ function historyDetails(row, sessions, config) {
   if (h.folded || standalone)
     settings.push(['Folding mode', standalone ? foldNames.standalone : compact ? 'Compact' : 'Preserve text'])
   if (standalone && limit) {
+    const windowLimit = h.budget?.initialInputTokens != null ? target : limit
     settings.push(['Start folding after', turns(limit)])
     if (h.folded)
       settings.push([
         'Recent window used',
-        windowUsed > limit
-          ? num(windowUsed) + ' (target ' + num(limit) + ')'
-          : num(windowUsed) + ' of ' + num(limit),
+        windowUsed > windowLimit
+          ? num(windowUsed) + ' (target ' + num(windowLimit) + ')'
+          : num(windowUsed) + ' of ' + num(windowLimit),
       ])
   } else if (limit && !h.incremental && !trigger)
     settings.push([stable ? 'Maximum recent history' : 'Rolling window', turns(limit)])
   if (h.reason === 'shorter context' && target) settings.push(['Reduced target on retry', turns(target)])
+  if (h.budget?.initialInputTokens != null && target < limit)
+    settings.push(['Window reduced for input limit', turns(target)])
   if (count != null && requests != null)
     settings.push([
       session ? 'Session requests folded so far' : 'Session requests folded by this point',

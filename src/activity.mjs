@@ -285,6 +285,12 @@ export function activity(changed, log, { usage, health } = {}) {
           context: detail.context,
           contextPercent: detail.contextPercent,
         })
+        if (!previous && detail.budget?.initialInputTokens != null)
+          note('TurnSafe', 'Adjusted history to fit input limit', {
+            initialInputTokens: detail.budget.initialInputTokens,
+            estimatedInputTokens: detail.budget.estimatedInputTokens,
+            maxInputTokens: detail.budget.maxInputTokens,
+          })
         if (detail.budget?.nearLimit) {
           const { blocked, estimatedInputTokens, maxInputTokens } = detail.budget
           note('TurnSafe', blocked ? 'Input token limit exceeded' : 'Warning · at least 85% of input limit', {
@@ -319,11 +325,12 @@ export function activity(changed, log, { usage, health } = {}) {
         // row.history before the preceding attempt's usage is reconciled.
         attemptNote = row.timeline.at(-1)
         if (row.history?.budget) {
-          const { originalInputTokens, estimatedInputTokens, maxInputTokens, evictedItems } =
+          const { originalInputTokens, estimatedInputTokens, encryptedInputTokens, maxInputTokens, evictedItems } =
             row.history.budget
           Object.assign(attemptNote, {
             originalInputTokens,
             estimatedInputTokens,
+            encryptedInputTokens,
             maxInputTokens,
             evictedItems,
           })

@@ -261,6 +261,71 @@ test('input budget declines a context retry that is smaller in bytes but larger 
   assert.equal(records.length, 1)
 })
 
+test('input budget keeps the newest possible encrypted prefix and preserves the decision on correction', t => {
+  const input = chat(12)
+  for (const item of original(input)) item.encrypted_content += '-'.repeat(8000)
+  const body = { input }
+  for (const reasoningPolicy of ['auto', 'stable']) {
+    const plan = fold(input, reasoningPolicy, 6)
+    const maxInputTokens = estimateInputTokens(plan.body) - 4000
+    const { begin, records } = sample(t, { reasoningPolicy, keepTurns: 6, maxInputTokens })
+    const request = begin(body)
+    const h = records[0]
+    assert.equal(request.blocked, false)
+    assert.equal(h.effectiveKeepTurns, plan.target)
+    assert.equal(h.budget.evictedItems, 0)
+    assert.equal(h.reasoning.kept, 11)
+    assert.deepEqual(h.reasoning.fallbacks, ['reasoning-budget'])
+    assert.deepEqual(original(request.prepared.input), original(input).slice(1))
+    assert.match(JSON.stringify(request.prepared.input[1]), /summary-0/)
+    const bytes = Buffer.from(JSON.stringify(request.prepared))
+    assert.equal(request.correct(bytes, 'reasoning', 34), undefined, 'recent reasoning stays native')
+    const corrected = request.correct(bytes, 'reasoning', 7)
+    assert.ok(corrected)
+    const sent = JSON.parse(corrected)
+    assert.deepEqual(original(sent.input), original(input).filter((_, i) => i !== 0 && i !== 2))
+    assert.ok(estimateInputTokens(sent) <= maxInputTokens)
+    assert.deepEqual(records[1].reasoning.fallbacks, ['reasoning-budget', 'reasoning-item'])
+    assert.equal(request.correct(corrected, 'reasoning'), undefined)
+  }
+})
+
+test('input budget never changes a client-managed window or the last four native turns to recover space', t => {
+  const { begin, records } = sample(t, { keepTurns: 80, maxInputTokens: 2000 })
+  const input = chat(20)
+  input.at(-2).encrypted_content = '-'.repeat(5000)
+  for (const body of [
+    { input },
+    { input, previous_response_id: 'response' },
+    { input, conversation: 'provider-history' },
+    { input: [...input, { type: 'compaction_trigger' }] },
+  ]) {
+    const request = begin(body)
+    assert.equal(request.blocked, true)
+    assert.equal(request.prepared, body)
+    assert.equal(records.at(-1).budget.evictedItems, 0)
+    assert.equal(records.at(-1).budget.initialInputTokens, undefined)
+    assert.equal(records.at(-1).sessionFolds, records.at(-1).session ? 0 : null)
+  }
+})
+
+test('input budget off preserves normal reasoning correction and never applies the saved cap', t => {
+  const { begin, records } = sample(t, { keepTurns: 4, maxInputTokens: 1, inputLimitEnabled: false })
+  const input = chat(9)
+  const session = begin({ input })
+  assert.equal(session.blocked, false)
+  assert.deepEqual(session.prepared, fold(input, 'auto', 4).body)
+  const corrected = session.correct(Buffer.from(JSON.stringify(session.prepared)), 'reasoning', 1)
+  assert.ok(corrected)
+  assert.deepEqual(original(JSON.parse(corrected).input), original(input).slice(1))
+  for (const record of records) {
+    assert.equal(record.budget.maxInputTokens, null)
+    assert.equal(record.budget.evictedItems, 0)
+    assert.equal(record.budget.blocked, false)
+    assert.equal(record.budget.nearLimit, false)
+  }
+})
+
 test('diagnostics count removals and explicit empty reports and ignore unrecognized records', () => {
   const removal = { action: 'removed', type: 'reasoning', reason: 'prefix_mismatch', id: 'r0' }
   assert.deepEqual(

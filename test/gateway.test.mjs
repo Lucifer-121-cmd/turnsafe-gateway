@@ -299,6 +299,194 @@ test('input budget inherits the gateway limit, flags a close fit and leaves Rela
   assert.equal((await portal('metrics')).activity[0].history, undefined)
 })
 
+// Synthetic counts and estimate from a pre-fold 413. No real prompts or opaque
+// values are needed to exercise this path. Keep outputs tiny so dropping the
+// oldest text alone cannot make the first one-turn adjustment fit.
+function preFoldOverflow() {
+  const body = { model: 'fixture', instructions: '', input: [{ role: 'user', content: 'PRIVATE-LATEST' }] }
+  for (let i = 0; i < 66; i++) {
+    if (i % 3 === 0 || i === 65)
+      body.input.push({ ...reasonItem(i), encrypted_content: 'PRIVATE-BLOB-' + i + '-'.repeat(7800) })
+    if (i % 7 === 0) body.input.push({ role: 'assistant', content: 'reply ' + i })
+    body.input.push(
+      { type: 'function_call', name: 'test', call_id: 'c' + i, arguments: '{}' },
+      { type: 'function_call_output', call_id: 'c' + i, output: 'passed ' + i }
+    )
+  }
+  body.instructions = '-'.repeat(232995 - estimateInputTokens(body))
+  return body
+}
+
+test('input budget recovers a 232,995-token estimate at turn 76 before the first 80-turn fold', async t => {
+  const { add, send, portal, hits, dir } = await fixture(t, (_, res) =>
+    res.writeHead(200, json).end('{"status":"completed","usage":{"input_tokens":41000,"output_tokens":9}}')
+  )
+  const { token, config } = await add('combined')
+  const body = preFoldOverflow()
+  assert.equal(estimateInputTokens(body), 232995)
+  assert.equal(foldExcessModelTurns(body, 80).folded, 0)
+  assert.equal(config.inputLimitToggleSupported, true)
+  for (const standaloneFolding of [false, true]) {
+    await portal('profile', { ...config.profiles[0], standaloneFolding })
+    const response = await send(token, body)
+    assert.equal(response.status, 200)
+    const sent = JSON.parse(hits.at(-1).body)
+    const metrics = await portal('metrics')
+    const row = metrics.activity[0]
+    const h = row.history
+    assert.equal(h.original, 76)
+    assert.equal(h.keepTurns, 80)
+    assert.ok(h.forwarded >= 4 && h.forwarded < 76)
+    assert.ok(h.effectiveKeepTurns < 80)
+    assert.equal(h.standaloneFolding, standaloneFolding)
+    assert.equal(h.reasoning.received, 23)
+    assert.ok(h.reasoning.kept > 0 && h.reasoning.kept < 23)
+    assert.equal(h.reasoning.fallbacks.includes('reasoning-budget'), !standaloneFolding)
+    assert.equal(h.budget.initialInputTokens, 232995)
+    assert.ok(h.budget.encryptedInputTokens > 100000)
+    assert.equal(h.budget.estimatedInputTokens, estimateInputTokens(sent))
+    assert.ok(h.budget.estimatedInputTokens <= 230000)
+    assert.equal(h.budget.blocked, false)
+    assert.equal(h.budget.evictedItems, 0)
+    assert.equal(row.tries, 1)
+    assert.equal(row.reportedInputTokens, 41000)
+    assert.equal(h.audit.textParts, h.audit.textKept)
+    assert.deepEqual(sent.input.slice(-12), body.input.slice(-12))
+    assert.deepEqual(sent.input[0], body.input[0])
+    assert.equal(sent.instructions, body.instructions)
+    const report = activityReport([row], { snapshotAt: metrics.now, exportedAt: Date.now() })
+    assert.deepEqual(report.requests[0].history.budget, h.budget)
+    assert.ok(report.requests[0].timeline.some(e => e.initialInputTokens === 232995))
+    assert.doesNotMatch(JSON.stringify(report), /PRIVATE-|fixture/)
+    assert.match(trace(row), /Before adjusting history.*Included for encrypted reasoning.*Window reduced/s)
+    t.diagnostic(`Standalone ${standaloneFolding} · 76 → ${h.forwarded} turns · 232995 → ${h.budget.estimatedInputTokens} estimated tokens`)
+  }
+  assert.equal(hits.length, 2)
+  assert.equal(fs.existsSync(join(dir, 'fold-archive')), false)
+})
+
+test('input budget handles a growing 120-turn tool session before and after the 80-turn boundary', async t => {
+  const { add, send, portal, hits } = await fixture(t, (hit, res) => {
+    const body = JSON.parse(hit.body)
+    const count = body.input.filter(item => item.type === 'function_call' || item.role === 'assistant').length
+    if (count >= 105 || estimateInputTokens(body) > 230000)
+      return res.writeHead(400, json).end('{"error":{"code":"context_length_exceeded"}}')
+    res.writeHead(200, sse).end(good)
+  })
+  const { token, config } = await add('combined')
+  await portal('profile', { ...config.profiles[0], standaloneFolding: true, maxInputTokens: 230000 })
+  const body = { model: 'fixture', session_id: 'growing', stream: true, input: ['keep starting instructions'] }
+  for (let i = 1; i <= 120; i++) {
+    if (i % 3 === 1) body.input.push({ ...reasonItem(i), encrypted_content: '-'.repeat(8600) })
+    body.input.push(
+      { type: 'function_call', name: 'test', call_id: 'c' + i, arguments: '{}' },
+      { type: 'function_call_output', call_id: 'c' + i, output: 'passed ' + i }
+    )
+    const result = await send(token, body)
+    assert.equal(result.status, 200, 'turn ' + i)
+    assert.equal(result.text, good)
+    const sent = JSON.parse(hits.at(-1).body)
+    assert.equal(sent.session_id, body.session_id)
+    assert.equal(sent.input[0], body.input[0])
+    assert.deepEqual(sent.input.slice(-2), body.input.slice(-2))
+    const ids = type => sent.input.filter(item => item.type === type).map(item => item.call_id)
+    assert.deepEqual(ids('function_call'), ids('function_call_output'))
+  }
+  const { activity, sessions, totals } = await portal('metrics')
+  assert.equal(totals.delivered, 120)
+  assert.equal(hits.length, 120)
+  assert.equal(sessions[0].errors, 0)
+  assert.equal(sessions[0].peak, 120)
+  const firstFold = activity.findLast(row => row.history.folded).history
+  assert.ok(firstFold.original < 80 && firstFold.budget.initialInputTokens > 230000)
+  assert.ok(activity.every(row => row.history.budget.estimatedInputTokens <= 230000))
+  assert.ok(activity.every(row => row.history.forwarded <= 80 && row.tries === 1))
+  assert.equal(activity[0].history.original, 120)
+  assert.equal(activity[0].history.sessionFolds, totals.folds)
+  assert.equal(activity[0].history.effectiveKeepTurns, 80)
+  t.diagnostic('First fold at ' + firstFold.original + ' turns. Final native turns ' + activity[0].history.forwarded)
+})
+
+test('input budget stays independent on three routes, including folded calls and compaction', async t => {
+  const { add, send, portal, hits, dir } = await fixture(t, null, { maxInputTokens: 230000 })
+  const a = await add('combined')
+  const b = await add('combined', { name: 'Second', inputLimitEnabled: false, nativeCompact: true })
+  const c = await add('turnsafe', { name: 'Third', inputLimitEnabled: false })
+  const stats = async token => JSON.parse((await send(token, undefined, '/stats')).text)
+  const body = { model: 'fixture', input: [{ role: 'user', content: 'PRIVATE-'.repeat(42000) }] }
+  const raw = JSON.stringify(body, null, 2)
+  assert.equal((await send(a.token, raw)).status, 413)
+  assert.equal((await stats(a.token)).config.maxInputTokens, 230000)
+  assert.equal(hits.length, 0)
+  for (const route of [b, c]) {
+    const { token } = route
+    assert.equal((await send(token, raw)).status, 200)
+    assert.equal(hits.at(-1).body.toString(), raw)
+    const info = await stats(token)
+    assert.equal(info.config.inputLimitEnabled, false)
+    assert.equal(info.config.maxInputTokens, null)
+    const row = info.activity[0]
+    const { budget } = row.history
+    assert.equal(budget.maxInputTokens, null)
+    assert.ok(budget.estimatedInputTokens > 230000)
+    assert.equal(budget.nearLimit, false)
+    assert.equal(budget.blocked, false)
+    assert.ok(trace(row).includes('Maximum input tokens</dt><dd>Off'))
+    assert.doesNotMatch(trace(row), /Near the input limit|HTTP 413/)
+    const current = route.config.profiles.find(p => p.id === route.profileId)
+    await portal('profile', { ...current, standaloneFolding: true, maxInputTokens: 1 })
+    const long = { ...body, input: [...exchanges(112), ...body.input] }
+    assert.equal((await send(token, long)).status, 200)
+    assert.deepEqual(JSON.parse(hits.at(-1).body), foldExcessModelTurns(long, 80, 70, 'standalone').body)
+    const h = (await stats(token)).activity[0].history
+    assert.equal(h.forwarded, 80)
+    assert.equal(h.budget.evictedItems, 0)
+    assert.equal(h.budget.initialInputTokens, undefined)
+  }
+  for (const [path, input] of [
+    ['/v1/responses/compact', body],
+    ['/v1/responses', { ...body, previous_response_id: 'resp_keep' }],
+    ['/v1/chat/completions', { messages: body.input }],
+  ]) {
+    const original = JSON.stringify(input, null, 2)
+    assert.equal((await send(b.token, original, path)).status, 200)
+    assert.equal(hits.at(-1).body.toString(), original)
+  }
+  assert.equal(hits.length, 7)
+  assert.equal((await send(a.token, raw)).status, 413)
+  assert.equal(hits.length, 7)
+  assert.equal(fs.existsSync(join(dir, 'fold-archive')), false)
+})
+
+test('input budget folds the oldest pair early in either API, with one archive and exact retry bytes', async t => {
+  const { add, send, portal, hits, dir } = await fixture(t, (_, res, n) =>
+    n % 2 ? res.writeHead(503, json).end('{}') : res.writeHead(200, json).end('{"status":"completed"}')
+  )
+  const { token, config } = await add('combined')
+  await portal('profile', { ...config.profiles[0], keepTurns: 80, maxInputTokens: 2000 })
+  for (const [path, field] of [['/v1/responses', 'input'], ['/v1/chat/completions', 'messages']]) {
+    const body = budgetHistory(field)
+    const res = await send(token, body, path)
+    assert.equal(res.status, 200)
+    assert.deepEqual(hits.at(-1).body, hits.at(-2).body)
+    const sent = JSON.parse(hits.at(-1).body)
+    assert.equal(estimateInputTokens(sent) <= 2000, true)
+    assert.deepEqual(sent[field][0], body[field][0])
+    assert.deepEqual(sent[field].slice(2), body[field].slice(3))
+    assert.deepEqual(sent.tools, body.tools)
+    assert.match(JSON.stringify(sent[field][1]), /archived 2 older folded items/)
+    const row = (await portal('metrics')).activity[0]
+    assert.equal(row.tries, 2)
+    assert.equal(row.history.budget.archiveSaved, true)
+    assert.equal(row.history.budget.evictedItems, 2)
+    assert.equal(row.history.forwarded, 5)
+    assert.equal(row.timeline.filter(e => e.event === 'Older folded items archived locally').length, 1)
+    assert.equal(row.timeline.filter(e => e.event === 'Adjusted history to fit input limit').length, 1)
+    assert.equal(fs.existsSync(join(dir, 'fold-archive')), true)
+  }
+  assert.equal(hits.length, 4)
+})
+
 test('input budget keeps each reported count with its attempt, including error streams', async t => {
   const error =
     'data: {"error":{"code":"session_turn_limit_exceeded"}}\n\ndata: {"usage":{"prompt_tokens":55}}\n\n'

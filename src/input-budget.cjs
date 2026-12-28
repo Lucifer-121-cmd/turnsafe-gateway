@@ -73,6 +73,27 @@ function pieces(word, table) {
   }
 }
 
+// Mixed-case runs include encoded reasoning. Count only same-case pairs in
+// BOTH tables. Leave a gap between matches so overlapping merges cannot count
+// twice. The last capital before lowercase can start a separate word.
+const commonPairs = new Uint8Array(128 * 128)
+for (const pair of o200k.keys()) {
+  if (/^(?:[a-z]{2}|[A-Z]{2})$/.test(pair) && cl100k.has(pair))
+    commonPairs[pair.charCodeAt(0) * 128 + pair.charCodeAt(1)] = 1
+}
+function denseCost(text, start, end) {
+  let count = end - start
+  for (let i = start; i + 1 < end; i++) {
+    const a = text.charCodeAt(i)
+    if (a < 97 && i + 2 < end && text.charCodeAt(i + 2) >= 97) continue
+    if (commonPairs[a * 128 + text.charCodeAt(i + 1)]) {
+      count--
+      i += 2
+    }
+  }
+  return count
+}
+
 function textCost(text, cache) {
   let total = 0
   for (let i = 0; i < text.length; ) {
@@ -102,9 +123,8 @@ function textCost(text, cache) {
         i++
       }
       const length = i - start
-      // Long and mixed-case runs include opaque blobs and identifiers.
-      // Bound the work per run and charge one token per letter for these.
-      if (length === 1 || length > 16 || mixed) total += length
+      if (length === 1) total++
+      else if (length > 16 || mixed) total += denseCost(text, start, i)
       else {
         const word = text.slice(start - Number(text.charCodeAt(start - 1) === 32), i)
         let cost = cache.get(word)
@@ -154,6 +174,20 @@ function estimateInputTokens(body, wire) {
   return measure(body, wire).originalInputTokens
 }
 
+// Report the contribution of opaque values once, only on the selected plan.
+// This is a subset of the serialized estimate, not extra provider usage.
+function encryptedInputTokens(body) {
+  let total = 0
+  if (Array.isArray(body.input)) {
+    const cache = new Map()
+    for (const item of body.input) {
+      if (item?.type === 'reasoning' && typeof item.encrypted_content === 'string')
+        total += textCost(JSON.stringify(item.encrypted_content), cache) - 2
+    }
+  }
+  return total
+}
+
 function marker(field, count) {
   const text =
     '[[TurnSafe archived ' +
@@ -168,8 +202,8 @@ function marker(field, count) {
 
 // This is pure planning. Only an accepted plan is written to the private
 // archive, and the caller must complete that write before forwarding it.
-function planInputBudget(body, limit, wire) {
-  const maxInputTokens = inputTokenLimit(limit)
+function planInputBudget(body, limit, wire, enabled = true) {
+  const maxInputTokens = enabled === false ? null : inputTokenLimit(limit)
   const cache = new Map()
   const { originalInputTokens, canonicalTokens } = measure(body, wire, cache)
   const field = Array.isArray(body.input) ? 'input' : Array.isArray(body.messages) ? 'messages' : null
@@ -183,12 +217,13 @@ function planInputBudget(body, limit, wire) {
         estimatedInputTokens,
         maxInputTokens,
         evictedItems: records.length,
-        nearLimit: estimatedInputTokens * 100 >= maxInputTokens * 85,
-        blocked: estimatedInputTokens > maxInputTokens,
+        nearLimit: maxInputTokens !== null && estimatedInputTokens * 100 >= maxInputTokens * 85,
+        blocked: maxInputTokens !== null && estimatedInputTokens > maxInputTokens,
       },
     }
   }
-  if (originalInputTokens <= maxInputTokens || !field) return result(body, originalInputTokens)
+  if (maxInputTokens === null || originalInputTokens <= maxInputTokens || !field)
+    return result(body, originalInputTokens)
 
   const list = body[field]
   const ends = new Map()
@@ -238,5 +273,6 @@ module.exports = {
   markFolded,
   foldedGroup,
   estimateInputTokens,
+  encryptedInputTokens,
   planInputBudget,
 }

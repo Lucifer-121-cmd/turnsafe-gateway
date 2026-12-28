@@ -748,7 +748,8 @@ function foldExcessModelTurns(
   chunk = 70,
   style = 'lossless',
   policy = 'auto',
-  rejectedIndex
+  rejectedIndex,
+  summarizeThrough = -1
 ) {
   const field = getTurnField(body)
   if (!field) return { body, folded: 0, remaining: 0, total: 0, providerTurns: 0 }
@@ -843,7 +844,7 @@ function foldExcessModelTurns(
     for (const item of group.items) {
       // Preserve text emits one item per input. A provider can identify a
       // particular item in the output array as incompatible on a retry.
-      if (preserve && encryptedReasoning(item) && out.length !== rejectedIndex) {
+      if (preserve && encryptedReasoning(item) && out.length > summarizeThrough && out.length !== rejectedIndex) {
         preservedIndices.add(out.length)
         if (readableSummary(item)) olderSummaries++
         out.push(item)

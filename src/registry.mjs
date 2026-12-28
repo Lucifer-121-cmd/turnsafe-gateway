@@ -125,8 +125,16 @@ export function providerDraft(input, previous, port) {
 }
 function profile(input, previous) {
   const setting = (field, fallback) => input[field] ?? previous?.[field] ?? fallback
+  // Older saved profiles can predate these fields. Keep their original
+  // Auto and enabled defaults on load, restore and partial edits.
+  const defaults = previous
+    ? { reasoningPolicy: 'auto', inputLimitEnabled: true }
+    : { reasoningPolicy: 'stable', inputLimitEnabled: false }
   // Omit the limit to keep the current setting, or pass null to use the gateway default.
-  const { maxInputTokens = previous?.maxInputTokens ?? null } = input
+  const {
+    maxInputTokens = previous?.maxInputTokens ?? null,
+    inputLimitEnabled = previous?.inputLimitEnabled ?? defaults.inputLimitEnabled,
+  } = input
   // An additive flag keeps the saved configuration readable by v1.3.0.
   const foldStyle = oneOf(setting('foldStyle', 'lossless'), ['lossless', 'compact'])
   const standaloneFolding = bool(setting('standaloneFolding', false))
@@ -144,11 +152,12 @@ function profile(input, previous) {
     maxAttempts: int(setting('maxAttempts', 3), 'Total attempts', 1, 8),
     timeoutSec: int(setting('timeoutSec', 900), 'Total timeout', 5, 3600),
     keepTurns: int(setting('keepTurns', 80), 'Native history budget', 4, 10000),
+    inputLimitEnabled: bool(inputLimitEnabled),
     maxInputTokens:
       maxInputTokens === null ? null : int(maxInputTokens, 'Maximum input tokens', 1, MAX_INPUT_TOKENS),
     foldStyle,
     standaloneFolding,
-    reasoningPolicy: oneOf(setting('reasoningPolicy', 'auto'), ['auto', 'stable', 'summaries']),
+    reasoningPolicy: oneOf(setting('reasoningPolicy', defaults.reasoningPolicy), ['auto', 'stable', 'summaries']),
     compactThreshold,
     concurrency: int(setting('concurrency', 0), 'Profile concurrency', 0, 512),
     dailyUsd: money(setting('dailyUsd', 0), 'Daily spending limit'),
@@ -239,6 +248,7 @@ function envRecords(env, port) {
         name: 'TurnSafe · environment',
         providerId: fixed.id,
         mode: 'turnsafe',
+        inputLimitEnabled: oneOf(env.TURNSAFE_INPUT_LIMIT_ENABLED ?? '1', ['0', '1']) === '1',
         keepTurns: Math.max(4, Number(env.TURNSAFE_KEEP_TURNS || 80)),
         foldStyle:
           env.TURNSAFE_FOLD_STYLE === 'standalone' ? 'lossless' : env.TURNSAFE_FOLD_STYLE || 'lossless',
@@ -251,8 +261,9 @@ function envRecords(env, port) {
     key: { ...fixed, name: 'Environment key', profileId: fixed.id, token },
   }
 }
-function addSetup(raw, provider, mode, token, active = false) {
-  const route = profile({ name: provider.name, providerId: provider.id, mode })
+function addSetup(raw, provider, token, active = false, settings = {}) {
+  const { mode, inputLimitEnabled, reasoningPolicy } = settings
+  const route = profile({ name: provider.name, providerId: provider.id, mode, inputLimitEnabled, reasoningPolicy })
   const follow = !raw.profiles.length && !raw.activeId && !raw.keys.some(k => !k.profileId) && active
   const key = {
     id: id(),
@@ -356,6 +367,7 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
           maxAttempts,
           timeoutSec,
           keepTurns,
+          inputLimitEnabled,
           maxInputTokens,
           foldStyle,
           standaloneFolding,
@@ -373,6 +385,7 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
           maxAttempts,
           timeoutSec,
           keepTurns,
+          inputLimitEnabled,
           maxInputTokens,
           foldStyle,
           standaloneFolding,
@@ -446,7 +459,7 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
             }
         } else {
           const first = !live.profiles.length && !live.activeId && !keys.some(k => !k.profileId && k.token)
-          Object.assign(result, addSetup(next, p, input.mode ?? 'relaydesk', newToken(), first))
+          Object.assign(result, addSetup(next, p, newToken(), first, input))
         }
         break
       }
@@ -529,7 +542,7 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
       if (item.token) seen.add(item.token)
       const duplicate = next.providers.some(prev => prev.baseUrl === p.baseUrl && prev.apiKey === p.apiKey)
       notes.push({ name: p.name, collision: Boolean(collision), duplicate, revoked: !item.token })
-      if (!duplicate && !collision) addSetup(next, p, 'relaydesk', item.token ?? null)
+      if (!duplicate && !collision) addSetup(next, p, item.token ?? null)
     }
     validate(next, true)
     if (apply) {

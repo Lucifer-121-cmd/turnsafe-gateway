@@ -35,6 +35,8 @@ Options
 
 Environment overrides include GATEWAY_DATA_DIR, GATEWAY_PORT and GATEWAY_HEADLESS=1.
 TURNSAFE_MAX_INPUT_TOKENS sets the TurnSafe default (1–240000, normally 230000).
+Turn off the input limit per profile in the dashboard. For --turnsafe-env only,
+set TURNSAFE_INPUT_LIMIT_ENABLED=0 to keep folding without a local token cap.
 Older folded items removed to fit are saved as private plaintext in fold-archive/.
 Use --data-dir with all commands if your instance uses a custom directory.`
 

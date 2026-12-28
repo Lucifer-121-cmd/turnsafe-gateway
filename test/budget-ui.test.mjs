@@ -46,6 +46,22 @@ test('legacy servers and RelayDesk profiles keep their original summaries', () =
   assert.doesNotMatch(profiles({ ...config, profiles: [{ ...profile, mode: 'relaydesk' }] }), /Input limit/)
 })
 
+test('a profile can disable the token cap without losing its saved amount or turn window', () => {
+  const limited = { ...config, inputLimitToggleSupported: true }
+  const off = { ...profile, inputLimitEnabled: false, maxInputTokens: 220000 }
+  const form = profileForm(limited, off)
+  assert.match(form, /name="inputLimitEnabled"/)
+  assert.doesNotMatch(form, /name="inputLimitEnabled"[^>]*checked/)
+  assert.match(form, /name="maxInputTokens" value="220000"/)
+  assert.match(profileForm(limited, profile), /name="inputLimitEnabled"[^>]*checked/)
+  assert.doesNotMatch(profileForm(config, profile), /name="inputLimitEnabled"/)
+  const list = profiles({ ...limited, profiles: [off] })
+  assert.match(list, /Fold after 80 turns/)
+  assert.match(list, /Input limit · Off/)
+  assert.doesNotMatch(list, /gateway default|220,?000/)
+  assert.match(providerForm(1, null, true, true, true, true), /name="inputLimitEnabled"[^>]*checked/)
+})
+
 const request = {
   mode: 'combined',
   timeline: [],

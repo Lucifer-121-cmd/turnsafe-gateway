@@ -8,6 +8,7 @@ const {
   markFolded,
   foldedGroup,
   estimateInputTokens,
+  encryptedInputTokens,
   planInputBudget,
 } = require('../src/input-budget.cjs')
 const user = content => ({ role: 'user', content })
@@ -102,6 +103,26 @@ test('cost includes schemas, state, instructions, non-ASCII and original wire fo
     const dense = ('xqrwnkjlpzptxrwkdglmqvzfsc'.slice(0, n) + ' ').repeat(100)
     assert.ok(estimate({ input: dense }) >= dense.length * 0.75)
   }
+})
+
+test('mixed-case estimates count opaque values separately without exposing or exempting them', () => {
+  let seed = 1941
+  const bytes = Buffer.alloc(192000)
+  for (let i = 0; i < bytes.length; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    bytes[i] = seed >>> 24
+  }
+  const opaque = bytes.toString('base64url')
+  const make = value => ({ input: [{ type: 'reasoning', summary: [], encrypted_content: value }] })
+  const body = make(opaque)
+  const cost = encryptedInputTokens(body)
+  assert.equal(estimate(body) - estimate(make('')), cost)
+  assert.ok(cost > opaque.length * 0.8 && cost < opaque.length * 0.95)
+  assert.equal(estimate(make(opaque.repeat(2))) > 250000, true)
+  assert.ok(planInputBudget(make(opaque.repeat(2))).budget.blocked)
+  assert.equal(encryptedInputTokens({ input: [{ type: 'compaction', encrypted_content: opaque }] }), 0)
+  assert.equal(encryptedInputTokens({ input: [user(opaque)] }), 0)
+  assert.ok(planInputBudget({ input: [user(opaque.repeat(2))] }).budget.blocked)
 })
 
 test('a long list of short synthetic labels cannot hide inside an ordinary prose estimate', () => {

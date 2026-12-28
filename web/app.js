@@ -415,6 +415,9 @@ function providerInput(form) {
     ...(config.reasoningControls && { nativeCompact: f.has('nativeCompact') }),
     extraRoutes: f.has('extraRoutes'),
     mode: f.get('mode') || undefined,
+    ...(form.elements.inputLimitEnabled && f.get('mode') !== 'relaydesk' && {
+      inputLimitEnabled: f.has('inputLimitEnabled'),
+    }),
     breakerThreshold: Number(f.get('breakerThreshold') || 5),
     breakerCooldownSec: Number(f.get('breakerCooldownSec') || 30),
     rates: [...form.querySelectorAll('.rate-row')]
@@ -440,7 +443,13 @@ function formStatus(form, text, error = false) {
 function updateHistory(form) {
   const relay = form.elements.mode.value === 'relaydesk'
   form.querySelector('[data-history]').hidden = relay
-  if (form.elements.maxInputTokens) form.elements.maxInputTokens.disabled = relay
+  const toggle = form.elements.inputLimitEnabled
+  if (toggle) toggle.disabled = relay
+  if (form.elements.maxInputTokens) {
+    const off = toggle?.checked === false
+    form.elements.maxInputTokens.disabled = relay || off
+    form.querySelector('[data-limit-value]').hidden = off
+  }
   const style = form.elements.foldStyle.value
   $('fold-help').textContent = foldHelp[style]
   const settings = form.querySelector('[data-responses-settings]')
@@ -500,6 +509,8 @@ async function saveProfile(form) {
   for (const key of ['maxAttempts', 'timeoutSec', 'keepTurns', 'concurrency', 'outputReserve'])
     fields[key] = Number(fields[key])
   fields.dailyUsd = Number(fields.dailyUsd)
+  if (form.elements.inputLimitEnabled && fields.mode !== 'relaydesk')
+    fields.inputLimitEnabled = f.has('inputLimitEnabled')
   if (fields.maxInputTokens != null)
     fields.maxInputTokens = fields.maxInputTokens === '' ? null : Number(fields.maxInputTokens)
   if (fields.compactThreshold != null) fields.compactThreshold = Number(fields.compactThreshold)
@@ -521,6 +532,9 @@ async function saveProfile(form) {
       '. Affected keys — ' +
       names(affected(p.id)) +
       '. The next request can include conversation history.' +
+      (fields.inputLimitEnabled === false && p.inputLimitEnabled !== false
+        ? ' This profile will keep folding turns without enforcing a local input token limit.'
+        : '') +
       (fields.mode !== 'relaydesk' && fields.standaloneFolding && !p.standaloneFolding
         ? ' Standalone TurnSafe quotes older summaries and omits older encrypted items from the request.'
         : '')
@@ -743,7 +757,7 @@ async function action(button) {
       }
       return show(
         'Add provider',
-        providerForm(config.revision, null, false, config.reasoningControls, config.tokenBudgetSupported)
+        providerForm(config.revision, null, false, config.reasoningControls, config.tokenBudgetSupported, config.inputLimitToggleSupported)
       )
     }
     case 'edit-provider':
@@ -898,9 +912,13 @@ document.addEventListener('change', e => {
   if (e.target.id === 'guide-key') connectKey(e.target.value)
   if (
     e.target.form?.id === 'profile-form' &&
-    ['mode', 'providerId', 'foldStyle', 'reasoningPolicy'].includes(e.target.name)
+    ['mode', 'providerId', 'foldStyle', 'reasoningPolicy', 'inputLimitEnabled'].includes(e.target.name)
   )
     updateHistory(e.target.form)
+  if (e.target.form?.id === 'provider-form' && e.target.name === 'mode') {
+    const limit = e.target.form.querySelector('[data-limit-toggle]')
+    if (limit) limit.hidden = e.target.value === 'relaydesk'
+  }
   if (
     e.target.form?.id === 'provider-form' &&
     e.target.name === 'endpoint' &&

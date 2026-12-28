@@ -40,6 +40,7 @@ const historyReasons = [
   'shorter context',
 ]
 const fallbacks = [
+  'reasoning-budget',
   'threshold-size',
   'threshold-rejected',
   'reasoning-size',
@@ -70,6 +71,7 @@ function timelineEntry(note) {
           ...historyReasons,
           'Accepted',
           'First response',
+          'Adjusted history to fit input limit',
           'Older folded items archived locally',
           'Local archive write failed',
           'Input token limit exceeded',
@@ -87,7 +89,7 @@ function timelineEntry(note) {
     providerCode: allowed(note.providerCode, providerCodes),
     ...fields(
       note,
-      'ms delay original forwarded items encryptedKept providerStatus reportedTurns originalInputTokens estimatedInputTokens maxInputTokens evictedItems reportedInputTokens input output unknownAttempts'
+      'ms delay original forwarded items encryptedKept providerStatus reportedTurns initialInputTokens originalInputTokens estimatedInputTokens encryptedInputTokens maxInputTokens evictedItems reportedInputTokens input output unknownAttempts'
     ),
   }
 }
@@ -104,7 +106,7 @@ function historyDetails(h, session) {
     structured: fields(h.structured, 'replies toolCalls toolResults reasoning toolLists'),
     budget: fields(
       h.budget,
-      'originalInputTokens estimatedInputTokens maxInputTokens evictedItems nearLimit blocked archiveSaved archiveFailed'
+      'initialInputTokens originalInputTokens estimatedInputTokens encryptedInputTokens maxInputTokens evictedItems nearLimit blocked archiveSaved archiveFailed'
     ),
     audit:
       h.audit &&

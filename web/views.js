@@ -58,7 +58,7 @@ export function overview(config) {
     return `<div class="hero welcome">${art}
     <div><p class="eyebrow">First connection</p><h2>Add a provider</h2>
       <p>Choose an API and how to handle its traffic. We’ll create a local key for your first client.</p></div>
-    </div>${providerForm(config.revision, null, true, config.reasoningControls, config.tokenBudgetSupported)}`
+    </div>${providerForm(config.revision, null, true, config.reasoningControls, config.tokenBudgetSupported, config.inputLimitToggleSupported)}`
   const { provider, profile } = selected(config)
   const ready = !!provider?.enabled
   return `<div class="hero">${art}<div><p class="eyebrow">${ready ? 'Active profile' : profile ? 'Provider disabled' : 'No active profile'}</p>
@@ -273,7 +273,7 @@ export function profiles(config) {
       ${config.activeId === p.id ? state(provider?.enabled, 'Active', 'Disabled') : ''}</div>
       <p>${esc(provider?.name)} · ${esc(provider?.baseUrl)}</p>
       <small>${p.maxAttempts} max attempts · ${p.timeoutSec}s timeout · ${p.concurrency ? p.concurrency + ' calls' : 'provider concurrency'}${p.dailyUsd ? ' · $' + p.dailyUsd.toFixed(6) + '/day' : ''}${p.mode === 'relaydesk' ? '' : ' · Fold after ' + num(p.keepTurns) + ' turns · ' + esc(foldNames[style])}</small>
-      ${p.mode !== 'relaydesk' && config.tokenBudgetSupported ? `<small>Input limit · ${esc(num(inputLimit(config, p)))} tokens${p.maxInputTokens == null ? ' (gateway default)' : ''}</small>` : ''}
+      ${p.mode !== 'relaydesk' && config.tokenBudgetSupported ? `<small>Input limit · ${p.inputLimitEnabled === false ? 'Off' : esc(num(inputLimit(config, p))) + ' tokens' + (p.maxInputTokens == null ? ' (gateway default)' : '')}</small>` : ''}
       ${p.mode !== 'relaydesk' && provider?.endpoints.includes('responses') && p.reasoningPolicy ? `<small>Responses · ${esc(reasoning)}${p.compactThreshold ? ' · Provider compaction at ' + num(p.compactThreshold) + ' tokens' : ''}</small>` : ''}</div>
       <div class="buttons">${config.activeId !== p.id && provider?.enabled ? btn('activate', 'Make active', '', p.id) : ''}
         ${p.readOnly ? '<small>Environment</small>' : action('edit-profile', 'Edit', 'edit', p.id) + trash('profile', p)}</div>

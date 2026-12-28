@@ -158,12 +158,14 @@ test('existing profiles upgrade in memory and the new reasoning options persist 
   delete before.profiles[0].standaloneFolding
   delete before.profiles[0].compactThreshold
   delete before.profiles[0].maxInputTokens
+  delete before.profiles[0].inputLimitEnabled
   fs.writeFileSync(file, JSON.stringify(before))
   const upgrade = openRegistry(dir)
   const { provider, profile } = upgrade.authenticate(token)
   assert.equal(provider.nativeCompact, false)
   assert.equal(profile.standaloneFolding, false)
   assert.equal(profile.maxInputTokens, null)
+  assert.equal(profile.inputLimitEnabled, true)
   assert.deepEqual(
     [profile.reasoningPolicy, profile.compactThreshold, profile.keepTurns, profile.foldStyle],
     ['auto', 0, 80, 'lossless']
@@ -226,6 +228,36 @@ test('invalid input token limits cannot replace a saved limit on edit or restore
   assert.deepEqual(openRegistry(dir).view(), before)
 })
 
+test('input budget switch persists independently from the amount and from other profiles', t => {
+  const { dir, add, get, registry, edit } = setup(t)
+  const a = add('Capped', { mode: 'combined' })
+  const b = add('Other', { mode: 'turnsafe', inputLimitEnabled: false })
+  const other = get(b.keyId)
+  const profile = b.config.profiles[1]
+  assert.equal(profile.inputLimitEnabled, false)
+  assert.equal(a.config.profiles[0].inputLimitEnabled, true)
+  edit('profile', { ...profile, maxInputTokens: 210000 })
+  const update = { id: profile.id, providerId: profile.providerId, name: 'Renamed' }
+  edit('profile', { ...update, mode: 'relaydesk' })
+  edit('profile', { ...update, mode: 'combined' })
+  const saved = openRegistry(dir).authenticate(other).profile
+  assert.equal(saved.inputLimitEnabled, false)
+  assert.equal(saved.maxInputTokens, 210000)
+  const backup = JSON.parse(fs.readFileSync(join(dir, 'config.json')))
+  edit('profile', { ...update, inputLimitEnabled: true })
+  assert.equal(openRegistry(dir).authenticate(other).profile.maxInputTokens, 210000)
+  assert.equal(openRegistry(dir).authenticate(other).profile.inputLimitEnabled, true)
+  registry.restore(backup, true)
+  assert.deepEqual(openRegistry(dir).view().profiles.map(p => p.inputLimitEnabled), [true, false])
+  const before = registry.view()
+  for (const inputLimitEnabled of ['false', 0, 1, null]) {
+    assert.throws(() => edit('profile', { ...update, inputLimitEnabled }), /true or false/)
+    backup.profiles[1].inputLimitEnabled = inputLimitEnabled
+    assert.throws(() => registry.restore(backup, true), /true or false/)
+  }
+  assert.deepEqual(registry.view(), before)
+})
+
 test('standalone folding is opt-in per profile, persists and retains the previous reasoning setting', t => {
   const { dir, registry, add, edit, get } = setup(t)
   const first = add('Main', { mode: 'combined' })
@@ -284,6 +316,10 @@ test('environment setup never copies environment secrets, migration previews con
   assert.equal(registry.view().profiles[0].compactThreshold, 130000)
   assert.equal(registry.view().profiles[0].maxInputTokens, null)
   assert.equal(registry.view().profiles[0].readOnly, true)
+  assert.equal(registry.view().profiles[0].inputLimitEnabled, true)
+  const noLimit = openRegistry(dir, { env: { ...env, TURNSAFE_INPUT_LIMIT_ENABLED: '0' } })
+  assert.equal(noLimit.view().profiles[0].inputLimitEnabled, false)
+  assert.throws(() => openRegistry(dir, { env: { ...env, TURNSAFE_INPUT_LIMIT_ENABLED: 'off' } }))
   assert.throws(() => edit('provider-delete', { id: 'env-turnsafe' }))
   const p = {
     name: 'Imported',

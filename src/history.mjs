@@ -3,9 +3,10 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { atomicWrite, privateRead, check } from './storage.mjs'
 import { reasoningCounts } from './reasoning.mjs'
-import { inputTokenLimit, planInputBudget } from './input-budget.cjs'
+import { encryptedInputTokens, inputTokenLimit, planInputBudget } from './input-budget.cjs'
 import { saveFoldArchive } from './fold-archive.cjs'
 import {
+  MIN_NATIVE_TURNS,
   getTurnList,
   historyShape,
   providerTurnCount,
@@ -27,6 +28,54 @@ const numericFields = [
   'errors',
 ]
 const maxEntries = 1000
+
+// If the usual fold cannot fit, try a smaller recent window locally.
+// Every candidate starts from the original history, uses the same grouping
+// rules and gets a full budget check. Only the winning plan can be archived.
+function fitSmallerWindow(before, current, prepare, fit, policy, maxBodyBytes) {
+  const tryPlan = plan => {
+    const fitted = fit(plan)
+    if (fitted.budget.blocked) return
+    const length = Buffer.byteLength(JSON.stringify(fitted.body))
+    if (length <= maxBodyBytes) return { folded: plan, fitted, length }
+  }
+  // Prefer the existing representation. If the encrypted prefix itself is too
+  // large, check whether the selected window can work with supplied summaries.
+  const withSummaries = plan => {
+    if (!plan.preservedIndices?.size) return
+    const result = tryPlan(prepare(plan.target, 'summaries', false))
+    if (result) return { ...result, older: plan.preservedIndices }
+  }
+  let best = withSummaries(current)
+  let low = MIN_NATIVE_TURNS
+  let high = best ? 0 : Math.min(before, current.target) - 1
+  while (low <= high) {
+    const target = Math.floor((low + high) / 2)
+    const plan = prepare(target, policy, false)
+    const result = tryPlan(plan) ?? withSummaries(plan)
+    if (result) {
+      best = result
+      low = target + 1
+    } else high = target - 1
+  }
+  if (!best?.older) return best
+
+  // Narrow the fallback to the oldest necessary prefix. All positions refer
+  // to the untrimmed fold. Auto preserves the already chosen Stable boundary.
+  const older = [...best.older]
+  const target = best.folded.target
+  low = 0
+  high = older.length - 2
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2)
+    const candidate = tryPlan(prepare(target, 'auto', false, undefined, older[mid]))
+    if (candidate) {
+      best = candidate
+      high = mid - 1
+    } else low = mid + 1
+  }
+  return { ...best, summaries: true }
+}
 
 // sessions.json contains only counters and fingerprints. Any evicted quotes
 // are stored separately, and only when a request is about to be sent.
@@ -109,23 +158,25 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn, 
       !Object.hasOwn(body, 'context_management') &&
       (Array.isArray(body.input) || typeof body.input === 'string') &&
       profile.compactThreshold > 0
-    function prepare(budget, selection, native, rejectedIndex) {
+    function prepare(budget, selection, native, rejectedIndex, summarizeThrough = -1) {
       const plan = passthrough
         ? { body, providerTurns: before, folded: 0 }
-        : foldExcessModelTurns(body, budget, 70, style, selection, rejectedIndex)
+        : foldExcessModelTurns(body, budget, 70, style, selection, rejectedIndex, summarizeThrough)
       if (native)
         plan.body = {
           ...plan.body,
           context_management: [{ type: 'compaction', compact_threshold: profile.compactThreshold }],
         }
       plan.native = native
+      plan.summarizeThrough = summarizeThrough
       plan.target ??= budget
       return plan
     }
     // Keep the full fold for corrections. Fit before byte-limit fallbacks so
     // evicting an old quote can save an otherwise intact reasoning item.
     const limit = profile.maxInputTokens ?? defaultLimit
-    const fit = plan => planInputBudget(plan.body, limit, plan.body === body ? wire : undefined)
+    const fit = plan =>
+      planInputBudget(plan.body, limit, plan.body === body ? wire : undefined, profile.inputLimitEnabled)
     const size = plan =>
       plan.body === body ? originalBytes : Buffer.byteLength(JSON.stringify(plan.body), 'utf8')
     const fallbacks = []
@@ -137,6 +188,17 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn, 
       fitted = fit(folded)
       length = size(fitted)
       fallbacks.push('threshold-size')
+    }
+    let initialInputTokens
+    if (fitted.budget.blocked && !passthrough && before > MIN_NATIVE_TURNS) {
+      const smaller = fitSmallerWindow(before, folded, prepare, fit, policy, maxBodyBytes)
+      if (smaller) {
+        initialInputTokens = fitted.budget.originalInputTokens
+        folded = smaller.folded
+        fitted = smaller.fitted
+        length = smaller.length
+        if (smaller.summaries) fallbacks.push('reasoning-budget')
+      }
     }
     if (!fitted.budget.blocked && length > maxBodyBytes && folded.preservedIndices?.size) {
       const next = prepare(folded.target, 'summaries', folded.native)
@@ -173,7 +235,11 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn, 
         original: before,
         forwarded: folded.providerTurns,
         structured: historyShape(getTurnList(fitted.body)),
-        budget: { ...fitted.budget },
+        budget: {
+          ...fitted.budget,
+          ...(original?.encrypted && { encryptedInputTokens: encryptedInputTokens(fitted.body) }),
+          ...(initialInputTokens !== undefined && { initialInputTokens }),
+        },
         standaloneFolding: standalone,
         folded: folded.folded,
         keepTurns: profile.keepTurns,
@@ -233,13 +299,13 @@ export function historyStore(dir, { capacity = maxEntries, warn = console.warn, 
         } else if ((cause === 'reasoning' || cause === 'context') && folded.preservedIndices?.size) {
           // One compatibility retry per request. If the error specifically
           // identifies an older record, leave every other opaque item alone.
-          if (fallbacks.some(s => s.startsWith('reasoning-'))) return
+          if (fallbacks.some(s => s.startsWith('reasoning-') && s !== 'reasoning-budget')) return
           if (index !== undefined) {
             // The provider indexes the fitted list. The adapter indexes the
             // untrimmed fold. Retained items keep their object identity.
             const originalIndex = folded.body.input.indexOf(fitted.body.input[index])
             if (!folded.preservedIndices.has(originalIndex)) return
-            next = prepare(folded.target, 'auto', folded.native, originalIndex)
+            next = prepare(folded.target, 'auto', folded.native, originalIndex, folded.summarizeThrough)
             fallback = 'reasoning-item'
           } else {
             next = prepare(folded.target, 'summaries', folded.native)

@@ -8,13 +8,13 @@ TurnSafe Gateway is a local proxy for coding assistants that use the OpenAI-comp
 
 [Quick start](#quick-start) · [Upgrade from TurnSafe Proxy](#upgrading) · [Operator guide](docs/guide.md) · [Releases](https://github.com/Lucifer-121-cmd/turnsafe-gateway/releases)
 
-> **Local trial · 1.3.1-rc.4 (unreleased)**
+> **Local trial · 1.3.1-rc.5 (unreleased)**
 >
 > To share a test run, open **Activity**, filter to the requests you need and choose **[Download logs](docs/guide.md#download-logs)** before restarting. The JSON file replaces names with labels and excludes prompts, responses and credentials.
 >
-> TurnSafe and Combined now check the full request against a default limit of **230,000 estimated input tokens**. When necessary, the gateway moves the oldest folded messages to a **private plaintext archive** on this machine. Check [how it works and where data goes](docs/guide.md#input-token-limit) before using sensitive data. RelayDesk alone keeps its original behavior.
+> TurnSafe and Combined enable a cap of **230,000 estimated input tokens** by default. Use **Profiles → Edit → Limit input tokens** to turn it off on profiles that can accept larger requests. When the cap is on, the gateway can fold earlier and move older quotes to a **private plaintext archive**. [See how the limit works](docs/guide.md#input-token-limit).
 >
-> To match the old proxy's folding window, use **TurnSafe** or **Combined**. In **Profiles → Edit**, select **Older history → Standalone TurnSafe**, **Start folding after → 80** and **Maximum input tokens → 230000**. Existing profiles retain their settings. See the [side-by-side checks](VERIFICATION.md) and [trial instructions](docs/guide.md#standalone-turnsafe).
+> To use the old proxy's folding window, choose **TurnSafe** or **Combined**. In **Profiles → Edit**, select **Older history → Standalone TurnSafe** and **Start folding after → 80**. Keep the input cap on at **230000** for a provider with a 250K input ceiling. See the [side-by-side checks](VERIFICATION.md) and [trial instructions](docs/guide.md#standalone-turnsafe).
 
 ![TurnSafe Gateway dashboard showing 30 delivered requests, five retries and ten requests with folding on a demo provider](docs/dashboard.png)
 
@@ -71,7 +71,7 @@ See [direct client and CC Switch setup](docs/guide.md#connect-a-client), [API ro
 
 ## How much history reaches the provider?
 
-**Profiles → Edit → Maximum input tokens** sets the estimated cap for one TurnSafe or Combined profile. A blank field uses the gateway default. To change the default, launch with `TURNSAFE_MAX_INPUT_TOKENS=230000` or another whole number from 1 to 240,000. No tokenizer installation is needed.
+**Profiles → Edit → Limit input tokens** sets whether one TurnSafe or Combined profile enforces the local cap. With the switch on, **Maximum input tokens** accepts 1 to 240,000. A blank field uses the gateway default, normally 230,000. Set `TURNSAFE_MAX_INPUT_TOKENS` at launch to change the default. With the switch off, Activity still reports estimates and the profile keeps its normal turn folding.
 
 Open **Activity → Request details → History** to compare the estimate before and after archiving with the provider's input count when available. The gateway warns at 85%. It blocks an attempt if protected content still exceeds the cap (HTTP 413) or if it cannot save the archive (HTTP 507). Archived messages stay on disk until you remove them. The gateway never automatically adds them back. [Read the details](docs/guide.md#input-token-limit).
 
