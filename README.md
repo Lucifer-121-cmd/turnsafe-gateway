@@ -4,9 +4,11 @@
 
 Run one local gateway for coding clients. Save provider connections once, switch routes from the browser and inspect each request. TurnSafe handles conversation history. RelayDesk handles delivery. Both run in the same Node.js process. You can connect clients directly or keep CC Switch as an intermediary.
 
-![TurnSafe Gateway V2 dashboard with synthetic traffic, three providers and a five-minute activity chart](docs/dashboard.png)
+![TurnSafe Gateway V2 RC4 dashboard showing round robin across three providers, two queued requests and history folding statistics](docs/dashboard-rc4.png)
 
-*The screenshot uses mock traffic. [Activity](docs/activity.png) · [Analytics](docs/analytics.png) · [Provider editor](docs/provider.png) · [Routing editor](docs/routing.png) · [Mobile view](docs/mobile-overview.png)*
+*In this example with simulated traffic, all three providers are busy and two requests are waiting in FIFO queues.*
+
+[Activity](docs/activity.png) · [Analytics](docs/analytics.png) · [Provider editor](docs/provider.png) · [Routing editor](docs/routing.png) · [Codex setup](docs/codex-integration.png) · [Mobile view](docs/mobile-overview.png)
 
 ## Quick start
 

@@ -287,7 +287,7 @@ This recovery needs a self-contained, uncompressed Responses request with a mode
 
 **Overview** shows throughput, latency, token usage, failovers, active traffic, provider health, capacity and recent recovery events. **Analytics** includes run totals and estimated spending. **Recovery & logs** summarizes profile settings and cached entries. **Sessions** shows recent conversation fingerprints, the latest before-and-after counts, peaks, requests with folding and errors.
 
-![Overview with synthetic provider traffic](dashboard.png)
+![Gateway overview with simulated traffic, provider queues and folding statistics](dashboard-rc4.png)
 
 **Activity** filters by provider, profile, mode, search text, outcome and time. Open a row for its attempt timeline, including available protocol, model, recovery and history information. A failover can create a separate row per destination. Account for this when comparing row counts to client requests. Freeze holds the displayed table while live counters continue.
 
