@@ -15,6 +15,7 @@ import pkg from '../package.json' with { type: 'json' }
 const memory = process.argv.includes('--memory')
 // Verify that the launch environment, profile override and restart agree.
 process.env.TURNSAFE_MAX_INPUT_TOKENS = '220000'
+delete process.env.TURNSAFE_MAX_BODY_BYTES
 if (memory) {
   delete process.env.GATEWAY_TEST_TCP
   const { installMemoryTransport } = await import('../test/memory.mjs')
@@ -92,7 +93,7 @@ async function run() {
   }
   await post('unlock', { key: fs.readFileSync(join(dir, 'portal.key'), 'utf8').trim() })
   const { keyId, config } = await post('provider', {
-    name: 'Fixture',
+    name: 'Fixture', model: 'fixture',
     baseUrl: url(providerPort) + '/v1',
     apiKey: 'mock-upstream',
     mode: 'combined',
@@ -133,6 +134,7 @@ async function run() {
     ...config.profiles[0],
     revision: config.revision,
     standaloneFolding: true,
+    inputLimitEnabled: true,
     maxInputTokens: 230000,
   })
   await active.stop()

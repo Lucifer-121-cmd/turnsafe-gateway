@@ -129,6 +129,7 @@ async function unified(upstream, keepTurns, mode) {
     keepTurns,
     foldStyle: 'lossless',
     standaloneFolding: true,
+    inputLimitEnabled: true,
   })
   const { token } = edit('reveal', { id: keyId })
   // Read the saved policy back from disk to test a restart before resuming.

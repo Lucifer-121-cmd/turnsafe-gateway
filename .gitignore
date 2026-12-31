@@ -5,6 +5,7 @@ node_modules/
 *.log
 *.jsonl
 turnsafe-activity-*.json
+turnsafe-breakdown-*.csv
 data/
 fold-archive/
 dist/*.patch
@@ -26,3 +27,7 @@ sessions.json
 *.db
 session-state.json
 .DS_Store
+
+.turnsafe-gateway-v2/
+fold-cache/
+*.cache

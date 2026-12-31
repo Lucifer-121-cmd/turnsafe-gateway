@@ -1,11 +1,17 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
+import { DEFAULT_WINDOW, DEFAULT_COMPACT, contextError, validModel } from '../web/codex-model.js'
+import { defaultLimits, limitsError, efforts, effortError } from '../web/gateway-settings.js'
+import { supportsCompaction, upstreamProtocol } from '../web/endpoint-routing.js'
 import { MAX_INPUT_TOKENS } from './input-budget.cjs'
 import { check, ensureDir, InputError, int, newToken, same } from './storage.mjs'
 import { readRegistryFile, saveRegistryFile, protectRegistry, backupConfig } from './vault.mjs'
 
 export const MODES = ['relaydesk', 'turnsafe', 'combined']
+const PROTOCOLS = ['native', 'chat', 'responses', 'anthropic', 'google']
+const EFFORTS = Object.keys(efforts)
+const ROUTING_MODES = ['manual', 'failover', 'round-robin', 'weighted', 'least-latency']
 export const DEFAULT_PORT = 20570
 export const isLocal = h => ['127.0.0.1', 'localhost', '[::1]', '::1', '::ffff:127.0.0.1'].includes(h)
 const id = () => randomUUID()
@@ -58,6 +64,51 @@ function rateCard(rows) {
     }
   })
 }
+function modelAliases(value) {
+  check(
+    value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      [Object.prototype, null].includes(Object.getPrototypeOf(value)),
+    'Model aliases must be an object.'
+  )
+  const rows = Object.entries(value)
+  check(rows.length <= 256, 'Save up to 256 model aliases per provider.')
+  const aliases = new Map()
+  for (const [key, target] of rows) {
+    const name = label(key, 'Model alias', 160)
+    check(!['__proto__', 'prototype', 'constructor'].includes(name), 'Choose another model alias.')
+    check(!aliases.has(name), 'Model aliases must be unique.')
+    aliases.set(name, label(target, 'Target model', 160))
+  }
+  return Object.fromEntries(aliases)
+}
+function fallbackList(value) {
+  check(Array.isArray(value) && value.length <= 256, 'Save up to 256 fallback models per provider.')
+  const models = Array.from(value, model => label(model, 'Fallback model', 160))
+  check(new Set(models).size === models.length, 'Fallback models must be unique.')
+  return models
+}
+function routingSettings(value = {}, profiles) {
+  check(value && typeof value === 'object' && !Array.isArray(value), 'Invalid routing settings.')
+  const { mode = 'manual', members = [], sticky = true, stickyTtlSec = 1800 } = value
+  oneOf(mode, ROUTING_MODES)
+  check(Array.isArray(members) && members.length <= 512, 'Choose up to 512 routing profiles.')
+  check(mode === 'manual' || members.length, 'Choose at least one profile for automatic routing.')
+  const seen = new Set()
+  return {
+    mode,
+    members: Array.from(members, member => {
+      const profileId = uid(member?.profileId)
+      check(profiles.has(profileId), 'Choose a saved profile for routing.')
+      check(!seen.has(profileId), 'Each routing profile must be unique.')
+      seen.add(profileId)
+      return { profileId, weight: int(member.weight, 'Routing weight', 1, 100) }
+    }),
+    sticky: bool(sticky),
+    stickyTtlSec: int(stickyTtlSec, 'Session affinity duration', 1, 86400),
+  }
+}
 export function normalizeBase(value, port) {
   const raw = label(value, 'Base URL', 2048)
   check(URL.canParse(raw), 'Enter an absolute provider API root, including https://.')
@@ -96,13 +147,39 @@ export function providerDraft(input, previous, port) {
       endpoints.every(x => ['responses', 'chat/completions'].includes(x)),
     'Choose at least one inference endpoint.'
   )
-  const model = input.model ?? previous?.model ?? ''
+  const model = input.model === undefined ? previous?.model ?? '' : input.model
+  // Older records and catalog drafts may have no selected model yet.
+  check(model === '' || (typeof model === 'string' && validModel(model.trim()) && !model.includes(apiKey)),
+    'Choose a valid model ID without credentials.')
+  const codexContextWindow = input.codexContextWindow === undefined
+    ? previous?.codexContextWindow ?? DEFAULT_WINDOW : input.codexContextWindow
+  const codexAutoCompact = input.codexAutoCompact === undefined
+    ? previous?.codexAutoCompact ?? DEFAULT_COMPACT : input.codexAutoCompact
+  const error = contextError(codexContextWindow, codexAutoCompact)
+  check(!error, error)
+  const {
+    protocol = previous?.protocol ?? 'native',
+    translateAll = previous?.translateAll ?? false,
+    reasoningEffort = previous?.reasoningEffort ?? 'inherit',
+    modelMap = previous?.modelMap ?? {},
+    fallbackModels = previous?.fallbackModels ?? [],
+  } = input
+  const nativeResponses = upstreamProtocol({ protocol, endpoints, translateAll }, 'responses') === 'responses'
+  const effortIssue = effortError(reasoningEffort, protocol, nativeResponses)
+  check(!effortIssue, effortIssue)
   return {
     id: previous?.id || id(),
     name,
     baseUrl,
     apiKey,
     model: model ? label(model, 'Model', 160) : '',
+    codexContextWindow,
+    codexAutoCompact,
+    protocol: oneOf(protocol, PROTOCOLS),
+    translateAll: bool(translateAll),
+    reasoningEffort: oneOf(reasoningEffort, EFFORTS),
+    modelMap: modelAliases(modelMap),
+    fallbackModels: fallbackList(fallbackModels),
     rates: rateCard(input.rates ?? previous?.rates ?? []),
     breakerThreshold: int(
       input.breakerThreshold ?? previous?.breakerThreshold ?? 5,
@@ -125,6 +202,7 @@ export function providerDraft(input, previous, port) {
 }
 function profile(input, previous) {
   const setting = (field, fallback) => input[field] ?? previous?.[field] ?? fallback
+  const keepTurns = int(setting('keepTurns', 80), 'Native history budget', 4, 10000)
   // Older saved profiles can predate these fields. Keep their original
   // Auto and enabled defaults on load, restore and partial edits.
   const defaults = previous
@@ -133,12 +211,20 @@ function profile(input, previous) {
   // Omit the limit to keep the current setting, or pass null to use the gateway default.
   const {
     maxInputTokens = previous?.maxInputTokens ?? null,
+    foldStrategy = previous?.foldStrategy ?? 'classic',
+    retainTurns = previous?.retainTurns ?? Math.max(4, Math.floor(keepTurns * 7 / 10)),
+    foldCache = previous?.foldCache ?? false,
+    autoCompact = previous?.autoCompact ?? false,
     inputLimitEnabled = previous?.inputLimitEnabled ?? defaults.inputLimitEnabled,
   } = input
   // An additive flag keeps the saved configuration readable by v1.3.0.
   const foldStyle = oneOf(setting('foldStyle', 'lossless'), ['lossless', 'compact'])
   const standaloneFolding = bool(setting('standaloneFolding', false))
   check(!standaloneFolding || foldStyle === 'lossless', 'Choose either Standalone TurnSafe or Compact.')
+  check(!standaloneFolding || foldStrategy === 'classic', 'Standalone TurnSafe requires Classic folding.')
+  // A full form and a partial edit can both carry the previous retention target.
+  // Only that unchanged target can be clamped when reducing the history budget.
+  const clampRetention = keepTurns < previous?.keepTurns && retainTurns === previous.retainTurns
   const compactThreshold = int(setting('compactThreshold', 0), 'Provider compaction threshold', 0, 100000000)
   check(
     !compactThreshold || compactThreshold >= 1000,
@@ -151,7 +237,16 @@ function profile(input, previous) {
     mode: oneOf(setting('mode', 'relaydesk'), MODES),
     maxAttempts: int(setting('maxAttempts', 3), 'Total attempts', 1, 8),
     timeoutSec: int(setting('timeoutSec', 900), 'Total timeout', 5, 3600),
-    keepTurns: int(setting('keepTurns', 80), 'Native history budget', 4, 10000),
+    keepTurns,
+    foldStrategy: oneOf(foldStrategy, ['classic', 'windowed', 'maximal']),
+    retainTurns: int(
+      clampRetention ? Math.min(retainTurns, keepTurns) : retainTurns,
+      'Retained turns',
+      4,
+      keepTurns
+    ),
+    foldCache: bool(foldCache),
+    autoCompact: bool(autoCompact),
     inputLimitEnabled: bool(inputLimitEnabled),
     maxInputTokens:
       maxInputTokens === null ? null : int(maxInputTokens, 'Maximum input tokens', 1, MAX_INPUT_TOKENS),
@@ -159,6 +254,10 @@ function profile(input, previous) {
     standaloneFolding,
     reasoningPolicy: oneOf(setting('reasoningPolicy', defaults.reasoningPolicy), ['auto', 'stable', 'summaries']),
     compactThreshold,
+    codexSubagents: int(
+      input.codexSubagents === undefined ? previous?.codexSubagents ?? 0 : input.codexSubagents,
+      'Codex subagents', 0, 2147483647
+    ),
     concurrency: int(setting('concurrency', 0), 'Profile concurrency', 0, 512),
     dailyUsd: money(setting('dailyUsd', 0), 'Daily spending limit'),
     outputReserve: int(setting('outputReserve', 4096), 'Estimated output tokens', 1, 10000000),
@@ -170,7 +269,9 @@ function initial() {
     revision: 0,
     port: DEFAULT_PORT,
     running: true,
+    requestLimits: { ...defaultLimits },
     activeId: null,
+    routing: routingSettings(),
     providers: [],
     profiles: [],
     keys: [],
@@ -178,7 +279,7 @@ function initial() {
 }
 const validateIdList = (rows, max) => {
   check(Array.isArray(rows) && rows.length <= max, `Expected at most ${max} records.`)
-  const ids = new Set(rows.map(r => uid(r.id)))
+  const ids = new Set(Array.from(rows, r => uid(r?.id)))
   check(ids.size === rows.length, 'Duplicate ID.')
   return ids
 }
@@ -187,9 +288,14 @@ function validate(raw, allowEnv = false) {
   int(raw.port, 'Port', 1, 65535)
   int(raw.revision, 'Revision', 0, Number.MAX_SAFE_INTEGER)
   bool(raw.running)
+  const limits = raw.requestLimits ?? defaultLimits
+  const limitIssue = limitsError(limits.maxBodyMiB, limits.maxBufferMiB)
+  check(!limitIssue, limitIssue)
+  raw.requestLimits = { maxBodyMiB: limits.maxBodyMiB, maxBufferMiB: limits.maxBufferMiB }
   const pids = validateIdList(raw.providers, 128)
   const profiles = validateIdList(raw.profiles, 512)
   validateIdList(raw.keys, 1024)
+  raw.routing = routingSettings(raw.routing, profiles)
   check(
     raw.activeId === null || profiles.has(raw.activeId) || (allowEnv && raw.activeId === 'env-turnsafe'),
     'Invalid active profile.'
@@ -203,6 +309,10 @@ function validate(raw, allowEnv = false) {
   for (const p of raw.profiles) {
     check(p.id !== 'env-turnsafe' && pids.has(p.providerId), 'Missing profile provider.')
     Object.assign(p, profile(p, p))
+    check(
+      !p.autoCompact || supportsCompaction(find(raw.providers, p.providerId)),
+      'Automatic compaction requires native compaction on a Native or Responses provider with Responses enabled.'
+    )
   }
   for (const k of raw.keys) {
     check(
@@ -261,14 +371,23 @@ function envRecords(env, port) {
     key: { ...fixed, name: 'Environment key', profileId: fixed.id, token },
   }
 }
-function addSetup(raw, provider, token, active = false, settings = {}) {
-  const { mode, inputLimitEnabled, reasoningPolicy } = settings
-  const route = profile({ name: provider.name, providerId: provider.id, mode, inputLimitEnabled, reasoningPolicy })
+function addSetup(raw, provider, token, active = false, settings = {}, clientKeyMode = null) {
+  const route = profile({ ...settings, name: provider.name, providerId: provider.id })
+  const mode = clientKeyMode === null ? null : oneOf(clientKeyMode, ['shared', 'pinned'])
+  if (mode === 'shared') {
+    const existing = raw.keys.find(key => key.profileId === null && key.token)
+    if (existing) {
+      raw.providers.push(provider)
+      raw.profiles.push(route)
+      if (active) raw.activeId = route.id
+      return { profileId: route.id, keyId: existing.id, keyReused: true }
+    }
+  }
   const follow = !raw.profiles.length && !raw.activeId && !raw.keys.some(k => !k.profileId) && active
   const key = {
     id: id(),
-    name: follow ? 'Active profile' : provider.name,
-    profileId: follow ? null : route.id,
+    name: mode === 'shared' ? 'Shared gateway key' : follow ? 'Active profile' : provider.name,
+    profileId: mode === 'shared' || (mode === null && follow) ? null : route.id,
     token,
   }
   raw.providers.push(provider)
@@ -311,15 +430,28 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
       keys: [...source.keys, legacy.key],
     }
   }
-  let live = merged(raw)
-  function commit(next) {
+  // Resolve the ordered pool once per revision. The index never goes on disk
+  // or into a settings response, and pending requests keep the previous records.
+  function snapshotOf(source) {
+    const records = merged(source)
+    const providers = new Map(records.providers.map(p => [p.id, p]))
+    const routes = new Map(records.profiles.map(profile => [
+      profile.id, { profile, provider: providers.get(profile.providerId) },
+    ]))
+    const first = records.routing.members.find(m => routes.get(m.profileId).provider.enabled)
+    return { ...records, routes, firstEnabled: first?.profileId }
+  }
+  let live = snapshotOf(raw)
+  let routeRevision = live.revision
+  function commit(next, limitsOnly = false) {
     check(!readOnly, 'Read-only registry.')
     next.revision++
     validate(next, true)
-    const snapshot = merged(next)
+    const snapshot = snapshotOf(next)
     saveRegistryFile(file, next, vault)
     raw = next
     live = snapshot
+    if (!limitsOnly) routeRevision = live.revision
   }
   function view() {
     return {
@@ -327,7 +459,9 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
       protected: Boolean(vault),
       revision: live.revision,
       port: live.port,
+      requestLimits: structuredClone(live.requestLimits),
       activeId: live.activeId,
+      routing: structuredClone(live.routing),
       running: live.running,
       providers: live.providers.map(
         ({
@@ -335,6 +469,13 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
           name,
           baseUrl,
           model,
+          codexContextWindow,
+          codexAutoCompact,
+          protocol,
+          translateAll,
+          reasoningEffort,
+          modelMap,
+          fallbackModels,
           rates,
           breakerThreshold,
           breakerCooldownSec,
@@ -348,14 +489,21 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
           name,
           baseUrl,
           model,
+          codexContextWindow,
+          codexAutoCompact,
+          protocol,
+          translateAll,
+          reasoningEffort,
+          modelMap: { ...modelMap },
+          fallbackModels: [...fallbackModels],
           rates: structuredClone(rates),
           breakerThreshold,
           breakerCooldownSec,
           enabled,
-          endpoints,
+          endpoints: [...endpoints],
           nativeCompact,
           extraRoutes,
-          readOnly,
+          readOnly: readOnly === true || undefined,
         })
       ),
       profiles: live.profiles.map(
@@ -367,12 +515,17 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
           maxAttempts,
           timeoutSec,
           keepTurns,
+          foldStrategy,
+          retainTurns,
+          foldCache,
+          autoCompact,
           inputLimitEnabled,
           maxInputTokens,
           foldStyle,
           standaloneFolding,
           reasoningPolicy,
           compactThreshold,
+          codexSubagents,
           concurrency,
           dailyUsd,
           outputReserve,
@@ -385,16 +538,21 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
           maxAttempts,
           timeoutSec,
           keepTurns,
+          foldStrategy,
+          retainTurns,
+          foldCache,
+          autoCompact,
           inputLimitEnabled,
           maxInputTokens,
           foldStyle,
           standaloneFolding,
           reasoningPolicy,
           compactThreshold,
+          codexSubagents,
           concurrency,
           dailyUsd,
           outputReserve,
-          readOnly,
+          readOnly: readOnly === true || undefined,
         })
       ),
       keys: live.keys.map(({ id, name, profileId, token, readOnly }) => ({
@@ -402,7 +560,7 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
         name,
         profileId,
         revoked: !token,
-        readOnly,
+        readOnly: readOnly === true || undefined,
       })),
     }
   }
@@ -410,12 +568,17 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
     let found
     for (const key of live.keys) if (same(token, key.token)) found = key
     check(found, 'A valid local gateway key is required.', 401)
-    const selected = found.profileId ?? live.activeId
-    const route = live.profiles.find(p => p.id === selected)
-    check(route, 'Select an active profile in the gateway.', 503)
-    const provider = live.providers.find(p => p.id === route.providerId)
-    check(provider?.enabled, 'The selected provider is disabled.', 503)
-    return { provider, profile: route, keyId: found.id, revision: live.revision }
+    const pinned = found.profileId !== null
+    const automatic = !pinned && live.routing.mode !== 'manual'
+    const selected = automatic ? live.firstEnabled : (found.profileId ?? live.activeId)
+    const route = live.routes.get(selected)
+    check(
+      route,
+      automatic ? 'No enabled provider in this routing group.' : 'Select an active profile in the gateway.',
+      503
+    )
+    check(route.provider.enabled, 'The selected provider is disabled.', 503)
+    return { ...route, keyId: found.id, revision: live.revision, pinned }
   }
   function current(revision) {
     check(
@@ -438,7 +601,17 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
     const replace = (list, item) => {
       list[list.findIndex(x => x.id === item.id)] = item
     }
+    const removeMember = pid => {
+      const { routing } = next
+      if (!routing.members.some(m => m.profileId === pid)) return
+      routing.members = routing.members.filter(m => m.profileId !== pid)
+      if (routing.mode !== 'manual' && !routing.members.length) {
+        routing.mode = 'manual'
+        next.activeId = null
+      }
+    }
     const removeProfile = pid => {
+      removeMember(pid)
       next.profiles = next.profiles.filter(p => p.id !== pid)
       next.keys = next.keys.filter(k => k.profileId !== pid)
       if (next.activeId === pid) next.activeId = null
@@ -450,6 +623,9 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
         result.providerId = p.id
         if (previous) {
           replace(providers, p)
+          if (!supportsCompaction(p)) {
+            for (const route of profiles) if (route.providerId === p.id) route.autoCompact = false
+          }
           // Keep the names generated at onboarding in sync. Preserve
           // individually named profiles and keys.
           for (const route of profiles)
@@ -459,7 +635,10 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
             }
         } else {
           const first = !live.profiles.length && !live.activeId && !keys.some(k => !k.profileId && k.token)
-          Object.assign(result, addSetup(next, p, newToken(), first, input))
+          const clientKeyMode = input.clientKeyMode == null
+            ? null
+            : oneOf(input.clientKeyMode, ['shared', 'pinned'])
+          Object.assign(result, addSetup(next, p, newToken(), first, input, clientKeyMode))
         }
         break
       }
@@ -474,8 +653,12 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
       }
       case 'profile': {
         const prev = input.id ? find(profiles, input.id) : null
-        find(providers, input.providerId)
+        const provider = find(providers, input.providerId)
         const p = profile(input, prev)
+        if (prev && prev.providerId !== p.providerId) {
+          removeMember(p.id)
+          if (prev.autoCompact && !supportsCompaction(provider)) p.autoCompact = false
+        }
         if (prev) replace(profiles, p)
         else profiles.push(p)
         result.profileId = p.id
@@ -484,6 +667,9 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
       case 'profile-delete':
         find(profiles, input.id)
         removeProfile(input.id)
+        break
+      case 'routing':
+        next.routing = routingSettings({ ...next.routing, ...input }, new Set(profiles.map(p => p.id)))
         break
       case 'activate': {
         const target = find(live.profiles, input.id)
@@ -521,13 +707,21 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
       case 'running':
         next.running = bool(input.running)
         break
+      case 'request-limits': {
+        const issue = limitsError(input.maxBodyMiB, input.maxBufferMiB)
+        check(!issue, issue)
+        next.requestLimits = { maxBodyMiB: input.maxBodyMiB, maxBufferMiB: input.maxBufferMiB }
+        break
+      }
       default:
         throw new InputError('Unknown management action.', 404)
     }
-    commit(next)
+    commit(next, action === 'request-limits')
     return { ...result, config: view() }
   }
   function importRelay(source, apply = false) {
+    check(!(source?.version === 1 && Array.isArray(source.profiles) && Array.isArray(source.keys)),
+      'This is a TurnSafe Gateway registry. Use npm run backup and npm run restore to migrate your settings.')
     check(Array.isArray(source?.providers), 'Choose a RelayDesk config with a providers array.')
     const next = structuredClone(raw)
     const notes = []
@@ -587,16 +781,22 @@ export function openRegistry(dir, { env, readOnly = false, keyring } = {}) {
     },
     matches(providerId, draft) {
       const p = live.providers.find(x => x.id === providerId)
-      return p && p.baseUrl === draft.baseUrl && same(p.apiKey, draft.apiKey)
+      return p && p.baseUrl === draft.baseUrl && p.protocol === draft.protocol && same(p.apiKey, draft.apiKey)
     },
     routes() {
-      return live.profiles.map(profile => ({
-        profile,
-        provider: live.providers.find(p => p.id === profile.providerId),
-      }))
+      return Array.from(live.routes.values(), route => ({ ...route }))
+    },
+    get routing() {
+      return structuredClone(live.routing)
     },
     get revision() {
       return raw.revision
+    },
+    get routeRevision() {
+      return routeRevision
+    },
+    get requestLimits() {
+      return structuredClone(live.requestLimits)
     },
     get port() {
       return raw.port

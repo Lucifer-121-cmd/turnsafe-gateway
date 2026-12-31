@@ -109,6 +109,7 @@ async function run(dir) {
       name: 'Local TLS fixture',
       baseUrl: 'https://127.0.0.1:' + port + '/api/v1',
       apiKey: 'isolated-https-fixture',
+      reasoningPolicy: 'auto',
       mode: 'combined',
     })
     const standalone = registry.edit('profile', {

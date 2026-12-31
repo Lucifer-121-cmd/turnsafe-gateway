@@ -2,25 +2,42 @@
 
 ## Report a problem privately
 
-Use [GitHub private reporting](https://github.com/Lucifer-121-cmd/turnsafe-gateway/security/advisories/new) for a suspected vulnerability. Include your gateway and Node.js versions, operating system, expected behavior and a minimal example with invented inputs. Leave out real prompts, credentials, local configuration, private links and activity exports. Keep sensitive details out of public issues.
+Use [GitHub private reporting](https://github.com/Lucifer-121-cmd/turnsafe-gateway/security/advisories/new). Include the gateway and Node.js versions, operating system, expected behavior and a minimal example with invented inputs. Leave out real prompts, credentials, private links, configuration files, backups, caches and activity exports. Keep sensitive details out of public issues.
 
-## What the gateway protects
+## Access and destinations
 
-- The service binds to `127.0.0.1` and uses plain HTTP locally. Keep the listener private. For remote access, use a protected tunnel and restrict who can access the forwarded port.
-- The dashboard, clients and providers use separate credentials. The private dashboard link grants management access, including access to local client keys. Treat it like a password. Use a private terminal for `npm run portal`.
-- Use HTTPS for remote provider API roots. Choosing a provider allows it to receive request content. A client following the active profile can send existing conversation history to a new destination after a switch. Pin a client key to a profile when its destination should stay fixed.
-- Default storage is `~/.unified-gateway`. Provider and client keys are **plaintext by default**. Use a dedicated account and private directory. POSIX permissions are 0700 for the directory and 0600 for private files. On Windows, restrict access using the account's file permissions. Linux Secret Service protection and passphrase-encrypted backups are [optional](docs/guide.md#protecting-credentials).
-- **Activity → Download logs** creates a local JSON snapshot with per-file labels for providers, profiles, models and sessions. It includes timing, token counts and recognized status codes. Review these details before sharing. No upload happens automatically.
-- **Export recent JSONL** and the optional disk log include names and model identifiers. Keep these files, credentials, archives and backup passphrases outside source control.
+- TurnSafe Gateway **2.0.0-rc.4** listens on `127.0.0.1` over plain HTTP. Keep the listener private. The dashboard and client API share that listener. Port forwarding exposes both.
+- The private dashboard link unlocks management access, including changing providers and revealing local client keys. Keep the link, terminal output and administrator key private. Use `npm run portal` in a private terminal.
+- Give each supported client its own generated local key. Enter upstream keys only in the provider settings or the supported environment profile. Keep keys out of URLs, model aliases, labels and screenshots. Use HTTPS for remote API roots. HTTP is accepted for loopback fixtures.
+- A pinned key stays on its assigned profile. An administrator can still change that profile or its underlying provider. Following keys use the active profile in **Manual** mode. With [automatic routing](docs/guide.md#automatic-routing), every selected destination may receive the full conversation, tool outputs, files and other request data. Choose only providers authorized to receive it. Session affinity is temporary and cannot enforce isolation.
+- Translation can change request fields, tool representations and response events. A successful catalog check does not establish inference permission. The release checks use synthetic providers. Verify the client, provider and model combination before sending sensitive material.
+- Keep extra routes disabled unless required. Provider denials, authorization failures and hard session limits remain final. Do not use other credentials, model aliases, provider rotation or session changes to circumvent a refusal.
 
-## Folded conversation archives
+The [request size allowance](docs/guide.md#request-size-and-http-413) is separate from the optional token cap. The default is 128 MiB per body and 256 MiB across request buffers. Parsed data, transformations and replies use additional memory. Keep the listener private and choose limits appropriate for the available memory and concurrency.
 
-TurnSafe and Combined use an estimated input cap by default. When eligible folded quotes must leave an outbound request, the gateway saves those quotes under `fold-archive/` in the private data directory. **These files are plaintext, even with keyring protection.** They can contain sensitive text, tool arguments, results, media, source code and credentials quoted in a conversation. Access is restricted to the owner on POSIX. On Windows, use a private account and directory permissions. Directory hashes are identifiers and provide no confidentiality.
+## Applying Codex settings
 
-There is no automatic expiry or reinjection. Registry backups exclude these files. An interrupted save may leave unused chunks. Keep the entire directory private and exclude it from shared folders, source control and support reports. See [manual recovery and deletion](docs/guide.md#private-fold-archives). The dashboard and activity log show counts and outcomes without the archived content or filenames.
+The unlocked local portal can update the gateway user's Codex configuration. Protect the dashboard link as an administrator credential. The target is fixed by the gateway process. Apply requires a same-origin authenticated preview and confirmation for the current settings revision. A changed file invalidates the preview. Apply replaces the selected model, context window, auto-compact threshold and custom provider settings. Review model IDs returned by the upstream catalog before saving. Fetching a catalog does not modify Codex. Apply installs the selected local key in plaintext on disk, even if the gateway registry uses Secret Service. Prefer the manual environment variable option if that storage is unsuitable. The writer uses CC Switch-compatible atomic replacement, follows a configured Codex file symlink and preserves the link. The resolved target must be readable and writable by the gateway process. The adjacent timestamped backups contain the full prior configuration and can contain previous credentials. Treat them as private. See [Apply to Codex](docs/guide.md#apply-to-codex).
 
-## Limits
+## Private files and backups
 
-Quoted older tool output and replies may contain untrusted instructions. Folding preserves selected content and changes how the model sees it. It cannot guarantee recall. Provider processing or billing may begin before a connection fails. Set one total attempt to disable retries for requests where a duplicate would be costly.
+V2 uses `~/.turnsafe-gateway-v2`. V1 uses `~/.unified-gateway` by default. Keep the two data directories separate, including when setting `GATEWAY_DATA_DIR` or `--data-dir`. Use [encrypted backup and restore](docs/guide.md#migration-and-rollback) to transfer settings. A backup can restore revoked keys or an old destination, so preview it and review the restored configuration before connecting clients.
 
-If a credential leaks, revoke or rotate it at its source. Review saved profiles and dependent clients. A restored backup may reactivate older keys. See the [operator guide](docs/guide.md#backup-and-restore) before applying one.
+**Provider and client keys are plaintext by default.** On POSIX, use a private directory with mode `0700` and private files with mode `0600`. On Windows, restrict access to the account running the gateway. Linux [Secret Service protection](docs/guide.md#protecting-credentials) covers the registry and portal key. Backup encryption uses a separate passphrase. Keep backups and passphrases apart. Neither mechanism protects an already compromised running account.
+
+| Data | Exposure and retention |
+| --- | --- |
+| `fold-cache/` | Optional. Generated history quotes can contain private text. AES-256-GCM protects each entry with a key stored separately in **the same folder**, `fold-cache/.key`. Anyone who copies the folder can obtain both the key and the data. Entries expire after 24 hours and are pruned during use. **Recovery & logs → Clear cache** removes managed entries, the key and in-memory compaction checkpoints. |
+| `fold-archive/` | **Plaintext**, including with keyring or cache encryption enabled. If an enabled input limit requires quotes to be omitted, the gateway saves them here before forwarding. They can include prompts, source code, tool results, media and credentials quoted in a conversation. Files persist until [manual removal](docs/guide.md#private-fold-archives). Clearing the cache leaves these files intact. |
+| `sessions.json` and `usage.json` | Local fingerprints, counters and usage metadata, including model identifiers. Protect them as operational records. |
+| `activity.jsonl` and **Export recent JSONL** | Include names and model identifiers. The on-disk log requires `--log`. Protect and rotate it separately. |
+| **Analytics → Export CSV** | Generated row labels, counts and timing information for the selected provider or model groups. The displayed names stay out of the file. |
+| **Activity → Download logs** | The filtered JSON file uses per-file labels. Times, byte sizes, token counts and recognized errors may still identify a run. Review it before sharing. No automatic upload occurs. |
+
+The registry backup excludes conversation archives, cached quotes, cache keys, checkpoints, session counters, activity and usage records. Keep the complete data directory out of source control, shared folders and public support reports. Disabling a feature can leave previously written files in place.
+
+## Operational limits
+
+Quoted replies and tool outputs can contain untrusted instructions. Folding changes how a model sees earlier content and cannot guarantee recall. Provider work and billing can begin before a failed connection becomes visible. Use one total attempt for operations where replay would be costly, and disable retries in the calling client. Optional automatic compaction can send older history to the selected provider and incur additional charges.
+
+If a credential leaks, revoke or rotate it at its source. Review dependent clients, saved destinations and any backups that may contain the old credential. Treat files containing the leaked value as sensitive even after rotation.

@@ -1,4 +1,10 @@
 import { encryptedReasoning, getTurnList } from './session-adapter.cjs'
+import { reportedEfforts } from '../web/gateway-settings.js'
+export function responseEffort(body) {
+  if (body?.reasoning?.experimental?.persistent?.deadline === '24h') return 'persistent'
+  const effort = body?.reasoning?.effort ?? body?.reasoning_effort ?? body?.output_config?.effort
+  return reportedEfforts.includes(effort) ? effort : undefined
+}
 
 // Only counters leave the request. In particular, never send provider item
 // IDs, raw transformation lists or encrypted_content to the activity feed.
@@ -18,6 +24,8 @@ export function reasoningCounts(body) {
 export function providerReport(response) {
   const transformations = response?.input_transformations
   const report = {}
+  const effort = responseEffort(response)
+  if (effort) report.effort = effort
   const context = response?.reasoning?.context
   if (context === 'current_turn' || context === 'all_turns') report.context = context
   if (Array.isArray(transformations)) {

@@ -29,6 +29,7 @@ jobs:
       - name: Check tracked files
         if: runner.os == 'Linux'
         run: node scripts/hygiene.mjs
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run check
       - run: npm test
       - run: npm run verify:offline

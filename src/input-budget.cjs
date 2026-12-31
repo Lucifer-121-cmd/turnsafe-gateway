@@ -153,10 +153,11 @@ function textCost(text, cache) {
   return total
 }
 
-function measure(body, wire, cache = new Map()) {
+function measure(body, wire, cache = new Map(), includeBytes = false) {
   const items =
     (Array.isArray(body.input) ? body.input.length : 0) +
-    (Array.isArray(body.messages) ? body.messages.length : 0)
+    (Array.isArray(body.messages) ? body.messages.length : 0) +
+    (Array.isArray(body.contents) ? body.contents.length : 0)
   const tools = Array.isArray(body.tools) ? body.tools.length : 0
   const canonical = JSON.stringify(body)
   const overhead = 48 + ITEM_OVERHEAD * items + 24 * tools
@@ -167,7 +168,10 @@ function measure(body, wire, cache = new Map()) {
     const raw = wire.toString('utf8')
     if (raw !== canonical) originalInputTokens = Math.max(canonicalTokens, overhead + textCost(raw, cache))
   }
-  return { originalInputTokens, canonicalTokens }
+  // Keep numeric lengths only. A long search must not hold serialized
+  // transcripts from earlier candidates while projecting another body.
+  const bytes = includeBytes ? Buffer.byteLength(wire ?? canonical) : undefined
+  return { originalInputTokens, canonicalTokens, bytes }
 }
 
 function estimateInputTokens(body, wire) {
@@ -200,15 +204,40 @@ function marker(field, count) {
     : { role: 'user', content: text }
 }
 
+// Replace only process-marked quotes. All retained records keep their object
+// identity, including protocol-specific blocks owned by a native encoder.
+function withoutQuotes(body, field, records, count, notice = marker(field, count)) {
+  const kept = []
+  let next = 0
+  for (const [index, item] of body[field].entries()) {
+    if (next < count && index === records[next].index) {
+      if (!next) kept.push(notice)
+      next++
+    } else kept.push(item)
+  }
+  return { ...body, [field]: kept }
+}
+
 // This is pure planning. Only an accepted plan is written to the private
 // archive, and the caller must complete that write before forwarding it.
-function planInputBudget(body, limit, wire, enabled = true) {
+function planInputBudget(body, limit, wire, enabled = true, projectBody) {
   const maxInputTokens = enabled === false ? null : inputTokenLimit(limit)
   const cache = new Map()
-  const { originalInputTokens, canonicalTokens } = measure(body, wire, cache)
+  const project = maxInputTokens !== null && typeof projectBody === 'function'
+  const outgoing = project ? projectBody(body) : body
+  const originalWire = outgoing === body ? wire : undefined
+  // An uncapped request is never evicted. Reuse its serialized byte count
+  // in history planning instead of stringifying a large folded chat again.
+  const initial = measure(outgoing, originalWire, cache, project || maxInputTokens === null)
+  const { originalInputTokens, canonicalTokens } = initial
   const field = Array.isArray(body.input) ? 'input' : Array.isArray(body.messages) ? 'messages' : null
-  function result(prepared, estimatedInputTokens, records = []) {
+  function result(prepared, estimatedInputTokens, records = [], projected = outgoing, measured = initial) {
     return {
+      ...(maxInputTokens === null && { bodyBytes: measured.bytes }),
+      ...(project && {
+        projectedBytes: measured.bytes,
+        projectedEncryptedTokens: encryptedInputTokens(projected),
+      }),
       body: prepared,
       field,
       records,
@@ -234,6 +263,35 @@ function planInputBudget(body, limit, wire, enabled = true) {
   // Walk once from oldest to newest. Never cut inside an interval, even
   // for interleaved results or a protected item in the middle of a group.
   const records = []
+  // Translations can merge messages, omit opaque fields, and re-encode
+  // native content. Canonical quote sizes cannot predict the resulting
+  // token count. Search the legal boundaries and measure each actual body.
+  if (project) {
+    const cuts = []
+    let end = -1
+    for (let i = 0; i < list.length; i++) {
+      const group = foldedGroups.get(list[i])
+      if (!group) continue
+      end = Math.max(end, ends.get(group))
+      records.push({ index: i, item: list[i] })
+      if (i === end) cuts.push(records.length)
+    }
+    let low = 0, high = cuts.length - 1, best
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2)
+      const count = cuts[mid]
+      const candidate = withoutQuotes(body, field, records, count)
+      const projected = projectBody(candidate)
+      const measured = measure(projected, undefined, cache, true)
+      if (measured.originalInputTokens <= maxInputTokens) {
+        best = { candidate, count, projected, measured }
+        high = mid - 1
+      } else low = mid + 1
+    }
+    if (!best) return result(body, originalInputTokens)
+    const { candidate, count, projected, measured } = best
+    return result(candidate, measured.originalInputTokens, records.slice(0, count), projected, measured)
+  }
   // Changed requests are sent as canonical JSON. Do not charge indentation
   // from an earlier representation after the first eviction.
   let end = -1,
@@ -250,15 +308,7 @@ function planInputBudget(body, limit, wire, enabled = true) {
     if (i < end || remaining >= maxInputTokens) continue
     const notice = marker(field, records.length)
     if (remaining + textCost(JSON.stringify(notice), cache) + ITEM_OVERHEAD + 1 > maxInputTokens) continue
-    const kept = []
-    let next = 0
-    for (let j = 0; j < list.length; j++) {
-      if (j === records[next]?.index) {
-        if (!next) kept.push(notice)
-        next++
-      } else kept.push(list[j])
-    }
-    const prepared = { ...body, [field]: kept }
+    const prepared = withoutQuotes(body, field, records, records.length, notice)
     const final = measure(prepared, undefined, cache).originalInputTokens
     if (final <= maxInputTokens) return result(prepared, final, records)
     break // Fail closed if accounting drifts from the final serialization.

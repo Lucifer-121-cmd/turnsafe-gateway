@@ -1,3 +1,5 @@
+import { reportedEfforts } from './gateway-settings.js'
+
 // Build a portable report from the Activity view, never from the registry
 // or disk logs. Keep explicit field lists so new metadata stays private by default.
 const allowed = (value, choices) => (choices.includes(value) ? value : undefined)
@@ -6,6 +8,10 @@ const providerCodes = [
   'session_turn_limit_exceeded',
   'session_request_limit_exceeded',
   'invalid_api_key',
+  'permission_error',
+  'authentication_error',
+  'rate_limit_error',
+  'overloaded_error',
   'invalid_request_error',
   'invalid_encrypted_content',
   'unknown_parameter',
@@ -27,6 +33,8 @@ const causes = [
   'rate_limit_exceeded',
   'upstream_5xx',
   'network',
+  'model',
+  'native_compact',
   'timeout',
   'stream',
 ]
@@ -70,11 +78,22 @@ function timelineEntry(note) {
       : allowed(note.event, [
           ...historyReasons,
           'Accepted',
+          'Queued for provider slot',
+          'Provider slot acquired',
+          'Failover to approved provider',
+          'Protocol translated',
+          'Optional web search omitted',
+          'Model fallback',
+          'Reused provider checkpoint',
+          'Provider compacted history',
           'First response',
           'Adjusted history to fit input limit',
           'Older folded items archived locally',
           'Local archive write failed',
           'Input token limit exceeded',
+          'Upload exceeds byte limit',
+          'Prepared request exceeds byte limit',
+          'Warning · at least 85% of request size limit',
           'Warning · at least 85% of input limit',
           'Provider usage reconciled',
           'Usage estimated',
@@ -89,7 +108,7 @@ function timelineEntry(note) {
     providerCode: allowed(note.providerCode, providerCodes),
     ...fields(
       note,
-      'ms delay original forwarded items encryptedKept providerStatus reportedTurns initialInputTokens originalInputTokens estimatedInputTokens encryptedInputTokens maxInputTokens evictedItems reportedInputTokens input output unknownAttempts'
+      'ms delay position queueWaitMs original forwarded items compactPrefix encryptedKept providerStatus reportedTurns initialInputTokens originalInputTokens estimatedInputTokens encryptedInputTokens maxInputTokens evictedItems reportedInputTokens input output unknownAttempts preparedBytes'
     ),
   }
 }
@@ -99,9 +118,10 @@ function historyDetails(h, session) {
   return {
     session,
     reason: allowed(h.reason, historyReasons),
+    foldStrategy: allowed(h.foldStrategy, ['classic', 'windowed', 'maximal']),
     ...fields(
       h,
-      'original forwarded folded keepTurns effectiveKeepTurns standaloneFolding incremental sessionFolds sessionRequests context contextPercent'
+      'original forwarded folded keepTurns retainTurns foldCache cachedItems cacheHit protectedGroups effectiveKeepTurns standaloneFolding incremental sessionFolds sessionRequests context contextPercent'
     ),
     structured: fields(h.structured, 'replies toolCalls toolResults reasoning toolLists'),
     budget: fields(
@@ -144,9 +164,14 @@ export function activityReport(rows, { gatewayVersion, snapshotAt, frozen, expor
       request: index + 1,
       ...fields(
         row,
-        'time revision tries firstMs durationMs replyBytes providerStatus reportedTurns reportedInputTokens'
+        'time revision tries firstMs durationMs replyBytes providerStatus reportedTurns reportedInputTokens compacted checkpointReused compactionInput compactionOutput translated modelFallback requestBytes preparedBytes maxBodyBytes partialUpload nearBodyLimit'
       ),
+      limitSource: allowed(row.limitSource, ['upload', 'prepared', 'tokens', 'provider']),
       provider: provider(row.providerId),
+      failoverFrom: provider(row.failoverFrom),
+      clientProtocol: allowed(row.clientProtocol, ['responses', 'chat', 'anthropic', 'google']),
+      upstreamProtocol: allowed(row.upstreamProtocol, ['responses', 'chat', 'anthropic', 'google']),
+      reasoningEffort: allowed(row.reasoningEffort, reportedEfforts),
       profile: profile(row.profileId),
       model: model(row.model),
       mode: allowed(row.mode, ['relaydesk', 'turnsafe', 'combined']),
@@ -156,6 +181,8 @@ export function activityReport(rows, { gatewayVersion, snapshotAt, frozen, expor
         '/v1/responses/compact',
         '/v1/models',
         '/v1/other',
+        '/v1/messages',
+        '/v1/models/generateContent',
       ]),
       outcome: allowed(row.outcome, [
         'active',
@@ -189,9 +216,13 @@ export function activityReport(rows, { gatewayVersion, snapshotAt, frozen, expor
         'response.incomplete',
         'response.done',
         'finish_reason',
+        'finishReason',
+        'message_stop',
+        'blockReason',
         '[DONE]',
       ]),
       providerReport: report && {
+        effort: allowed(report.effort, reportedEfforts),
         ...fields(report, 'removed prefix turnBoundary modelMismatch identityMismatch compaction'),
         context: allowed(report.context, ['current_turn', 'all_turns']),
       },

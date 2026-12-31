@@ -1,5 +1,49 @@
 # Changelog
 
+## 2.0.0-rc.4 - Dashboard limits and reasoning presets
+
+- Added saved Request limits controls with Default and Large chats presets.
+- Added Max, Ultra and Persistent reasoning choices.
+- Activity and exported logs preserve requested and provider-reported effort separately.
+- Unified Codex with the harness target selector and aligned Codex and harness configuration writes with CC Switch-compatible symlink resolution and atomic replacement.
+
+## 2.0.0-rc.3 · Large requests and Codex models
+
+- Raised the local per-request allowance from 32 to 128 MiB. Oversized uploads could fail before folding even with input token limiting off. Use `--max-body-mib` or `TURNSAFE_MAX_BODY_BYTES` to adjust it. Chunked uploads reserve only the bytes received.
+- Added a request size warning at 85%. Activity and its downloadable report distinguish upload, prepared request, token and upstream 413 errors. Reduced temporary copies of long histories.
+- Added **Fetch models** and a required model selection when adding or editing providers. Saved credentials can be reused at the same API root. Providers without a catalog accept an exact manual ID.
+- Added editable Codex context and auto-compaction settings, defaulting to 1,000,000 and 950,000 tokens. **Apply to Codex** and the manual TOML include the selected model and both settings. Reapply after changing them. A pool must have a common model ID or alias.
+
+## 2.0.0-rc.2 · Apply to Codex
+
+- Added a reviewed local Codex settings update with an automatic private backup and time-limited Undo. Both manual and automatic setup use the `custom` provider ID.
+- Added a separate per-profile Codex subagent limit. Apply defaults to off, with the lowest eligible limit used for automatic routes. Existing client files stay untouched until confirmation.
+- Added an isolated resume test. A saved chat with provider ID `custom` retained its history and its earlier tool declaration on Codex CLI 0.180.0. Restart and use a fresh chat to pick up disabled spawning.
+
+## 2.0.0-rc.1 · Routing, translation and history controls
+
+This release candidate was checked with synthetic local providers and the installed Codex and Claude Code CLIs. Live provider access, model behavior and production client settings remain unverified.
+
+### Before upgrading
+
+- V2 starts with an independent data directory at `~/.turnsafe-gateway-v2`. Keep V1 in `~/.unified-gateway` or its existing custom directory. Use the [encrypted backup and restore procedure](docs/guide.md#migration-and-rollback) for a copy of saved settings. Run each version on its own port during a trial.
+- Fresh profiles use **RelayDesk** unless you choose **TurnSafe** or **Combined**. New folding settings default to Classic, Preserve text, Stable, 80 turns and the local input limit off. Restored profiles retain prior choices and legacy defaults. Automatic routing, fold caching and context recovery require explicit configuration.
+
+### Connections and delivery
+
+- Added [provider protocols and model rules](docs/guide.md#provider-protocols-and-models) for supported Responses, Chat Completions, Messages and Google Generate Content calls, including JSON replies and streaming. Exact aliases, ordered model fallbacks and an effort override are available per provider. Native remains the default for existing Responses and Chat Completions routes.
+- Added [automatic routing](docs/guide.md#automatic-routing) for following keys. Select the participating profiles and choose Failover, Round robin, Weighted or Least latency. Session affinity is optional. Pinned and environment keys stay on their profiles. Provider-managed state has additional destination checks.
+- Retained finite attempt and time limits. Recognized hard session limits, provider access refusals and exhausted quota stop delivery. The gateway does not switch providers to evade those errors.
+
+### History and operations
+
+- Added the disposable `npm run demo`, client-specific connection instructions, request breakdowns by provider and model, and filtered CSV export. The existing Activity JSON download includes recognized protocol and retry diagnostics.
+- Extended input budgeting to measure provider-facing requests after conversion. Protected opaque agent messages and linked tool groups stay together. Distinct session hints separate counters and checkpoint reuse even when a prompt cache key is shared.
+
+- Added [Windowed and Maximal folding](docs/guide.md#folding-strategies), plus an [optional encrypted cache](docs/guide.md#local-fold-cache) for reusable folded quotes. Plaintext input-limit archives remain separate.
+- Added opt-in [provider compaction recovery](docs/guide.md#optional-provider-compaction) after a structured Responses context-length error. A fresh recovery normally uses three attempts, including the failed inference, the compact call and the retry.
+- Updated the dashboard with provider health, traffic, capacity, routing, history and recovery information. Added manual catalog checks for configured providers, health reset and cache clearing. Expanded regression, DOM and browser checks using local fixtures. See [verification](VERIFICATION.md).
+
 ## 1.3.1-rc.5 · Optional input limit (unreleased)
 
 - Added **Limit input tokens** to TurnSafe and Combined profiles. Existing profiles keep the cap enabled. Turning it off preserves the saved amount and keeps regular turn folding active without token-based archiving.

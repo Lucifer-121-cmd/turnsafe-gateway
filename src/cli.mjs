@@ -2,6 +2,7 @@
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
+import { homedir } from 'node:os'
 import { parseArgs } from 'node:util'
 import { pathToFileURL } from 'node:url'
 import pkg from '../package.json' with { type: 'json' }
@@ -9,6 +10,7 @@ import { openRegistry } from './registry.mjs'
 import { acquireWriter, adminSecret, check, defaultDir, ensureDir, int } from './storage.mjs'
 import { choosePort, parsePort } from './ports.mjs'
 import { createGateway } from './server.mjs'
+import { MiB, maxBodyMiB, maxBufferMiB } from '../web/gateway-settings.js'
 import { inputTokenLimit } from './input-budget.cjs'
 import { readBackup, readPassword } from './vault.mjs'
 
@@ -23,19 +25,22 @@ const help = `TurnSafe Gateway v${pkg.version} · Node 24+
   npm run restore -- FILE           Preview a backup, then repeat with --apply to restore
 
 Options
-  --data-dir DIR                    Dedicated private folder, default ~/.unified-gateway
+  --data-dir DIR                    Dedicated private folder, default ~/.turnsafe-gateway-v2
   --headless                        Fail on port conflict without waiting for input
   --turnsafe-env                    Include a read-only TurnSafe environment profile
   --passphrase-file FILE            Private backup password file for non-interactive use
   --log                             Append redacted request activity to activity.jsonl
   --max-inflight N                  Simultaneous calls, default 32
   --per-provider N                  Calls per upstream, default 12
-  --max-buffer-mib N                Aggregate request buffer allowance, default 256
+  --max-body-mib N                  Temporary request size override, 1–512 MiB
+  --max-buffer-mib N                Temporary shared buffer override, 1–4096 MiB
   --help                            Print these options
 
 Environment overrides include GATEWAY_DATA_DIR, GATEWAY_PORT and GATEWAY_HEADLESS=1.
+TURNSAFE_MAX_BODY_BYTES sets the request ceiling in bytes (1024–268435456).
+--max-body-mib takes precedence. The byte ceiling is separate from token limits.
 TURNSAFE_MAX_INPUT_TOKENS sets the TurnSafe default (1–240000, normally 230000).
-Turn off the input limit per profile in the dashboard. For --turnsafe-env only,
+New profiles start with the limit off. Enable it in Profiles. For --turnsafe-env only,
 set TURNSAFE_INPUT_LIMIT_ENABLED=0 to keep folding without a local token cap.
 Older folded items removed to fit are saved as private plaintext in fold-archive/.
 Use --data-dir with all commands if your instance uses a custom directory.`
@@ -63,6 +68,7 @@ export async function main(args = process.argv.slice(2), io = process) {
       apply: { type: 'boolean' },
       'max-inflight': { type: 'string' },
       'per-provider': { type: 'string' },
+      'max-body-mib': { type: 'string' },
       'max-buffer-mib': { type: 'string' },
     },
   })
@@ -70,6 +76,9 @@ export async function main(args = process.argv.slice(2), io = process) {
   if (v.help) {
     print(help)
     return
+  }
+  for (const name of ['data-dir', 'backup', 'restore', 'import', 'passphrase-file']) {
+    if (v[name] !== undefined) check(v[name].trim(), '--' + name + ' requires a non-empty path.')
   }
   check(
     [v.portal, v.import, v.keyring, v.backup, v.restore].filter(x => x !== undefined).length <= 1,
@@ -187,10 +196,15 @@ export async function main(args = process.argv.slice(2), io = process) {
     return
   }
   const limits = {
+    retry: v['max-body-mib'] !== undefined || process.env.TURNSAFE_MAX_BODY_BYTES ? {
+      maxBodyBytes: v['max-body-mib'] !== undefined
+        ? int(Number(v['max-body-mib']), 'Request body MiB', 1, maxBodyMiB) * MiB
+        : int(Number(process.env.TURNSAFE_MAX_BODY_BYTES), 'TURNSAFE_MAX_BODY_BYTES', 1024, maxBodyMiB * MiB),
+    } : {},
     maxInputTokens: inputTokenLimit(process.env.TURNSAFE_MAX_INPUT_TOKENS),
     maxInflight: int(Number(v['max-inflight'] ?? 32), 'Maximum concurrent requests', 1, 512),
     perProvider: int(Number(v['per-provider'] ?? 12), 'Per-provider requests', 1, 512),
-    maxBuffered: int(Number(v['max-buffer-mib'] ?? 256), 'Request buffer MiB', 1, 4096) * 1024 * 1024,
+    maxBuffered: v['max-buffer-mib'] === undefined ? undefined : int(Number(v['max-buffer-mib']), 'Request buffer MiB', 1, maxBufferMiB) * MiB,
   }
   const preferred = parsePort(v.port ?? process.env.GATEWAY_PORT ?? read().port)
   const listener = http.createServer({ headersTimeout: 15000, requestTimeout: 120000 })
@@ -206,7 +220,21 @@ export async function main(args = process.argv.slice(2), io = process) {
         const registry = openRegistry(dir, { env })
         secret = registry.protectedAdmin || adminSecret(dir)
         registry.savePort(bound)
-        service = createGateway({ registry, listener, dir, admin: secret, logActivity: v.log, ...limits })
+        // Only a regular local launch can update Codex. Demo and embedded
+        // gateways never inherit access to the operator's home directory.
+        const codexHome = process.env.CODEX_HOME
+          ? path.resolve(process.env.CODEX_HOME)
+          : path.join(homedir(), '.codex')
+        service = createGateway({
+          registry,
+          listener,
+          dir,
+          admin: secret,
+          logActivity: v.log,
+          codexHome,
+          harnessHome: process.env.TURNSAFE_HARNESS_HOME ? path.resolve(process.env.TURNSAFE_HARNESS_HOME) : homedir(),
+          ...limits,
+        })
       } catch (e) {
         release()
         throw e
@@ -219,12 +247,16 @@ export async function main(args = process.argv.slice(2), io = process) {
   print('  API       ' + base + '/v1')
   print('  Portal    ' + base + '/portal')
   print('  Data      ' + dir)
+  print('  Body cap  ' + limits.retry.maxBodyBytes / (1024 * 1024) + ' MiB per request')
   if (port !== preferred)
     print('  Port ' + port + ' is saved. Update your client base URL to ' + base + '/v1.')
   if (io.stdout.isTTY && !headless) {
     print('\nPrivate dashboard link · keep this link private')
     print(portalLink(port, secret))
-  } else print('Run npm run portal in a private terminal for the management link.')
+  } else {
+    const options = v['data-dir'] || process.env.GATEWAY_DATA_DIR ? ' -- --data-dir "<Data folder shown above>"' : ''
+    print('Run npm run portal' + options + ' in a private terminal for the management link.')
+  }
   let stopped
   return {
     service,

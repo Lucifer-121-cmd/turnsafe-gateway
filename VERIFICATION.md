@@ -1,5 +1,87 @@
 # TurnSafe Gateway verification
 
+## 2.0.0-rc.4 - Saved limits and reasoning presets
+
+Checked on Linux with Node.js 24.18.0 on December 29, 2026. Dashboard, Codex and provider tests use disposable homes and local mock providers.
+
+| Check | Observed result |
+| --- | --- |
+| Full suite | 600 tests passed offline. |
+| Browser | Chromium verified Max, Ultra, Persistent, saved limits, presets, reload, discard, mobile layout and existing V2 flows. |
+| Installed Codex | Max reached the mock as max, Ultra resolved to xhigh with spawning off, and Persistent reached the mock with a hosted clock and 24h deadline with spawning off. |
+| Saved request limits | Dashboard changes survived restart. Active uploads retained their original limits while new requests used the new settings. |
+
+## 2.0.0-rc.3 · Large uploads and Codex model settings
+
+Checked on Linux with Node.js 24.18.0 on December 29, 2026. These checks use local mock providers, synthetic histories and disposable client homes. No production chat was replayed. The tests establish local behavior. Providers can still impose their own request and token limits.
+
+| Check | Observed result |
+| --- | --- |
+| `npm run check`, `npm test` and `npm run verify` | Syntax passed. All 513 tests passed offline and again with loopback TCP enabled, with zero skips. Some suites always use in-memory transport. |
+| `npm run verify:large-resume` | Codex CLI 0.180.0 resumed a synthetic 148-turn conversation from a temporary home. A 48,587,695-byte upload reached the mock on the first attempt. The gateway kept 76 native turns, the oldest quoted reply and all 148 synthetic opaque items. The local token limit was off and there were zero evictions. With the old 32 MiB ceiling restored for comparison, Codex received HTTP 413 before any upstream attempt. |
+| [Request size tests](test/gateway.test.mjs) | Checked declared and chunked uploads, manual and pooled routes, the 85% warning, the exact byte boundary and four distinct 413 sources in Activity and downloads. Separate local HTTP trials passed at 45 MiB in Combined and 96 MiB in pooled TurnSafe mode. |
+| `npm run verify:offline` and `npm run verify:budget` | 79 focused budget tests passed. With the cap enabled, the oversized fixture went from 338,908 to 228,316 estimated input tokens and all 66 saved items were recovered exactly. |
+| `npm run verify:standalone` and `npm run verify:load` | All 486 Standalone HTTP bodies matched the trusted legacy version at the 80- and 60-turn settings. Eight clients completed 288 local HTTPS deliveries including 72 retries. |
+| `npm run verify:dom` and `npm run verify:browser` | Verified model discovery, selection, aliases, manual entry for an unsupported catalog, saved credentials, validation, editing and applying 500,000 / 475,000 token settings. Cancel left the file unchanged and Undo restored the original bytes. |
+| [Codex setup tests](test/v2-codex.test.mjs) | Checked the 1,000,000 / 950,000 defaults, active and pinned routes, mixed pools, missing models, profile conflicts, stale previews and preservation of unrelated TOML. |
+| `npm run verify:clients`, `npm run verify:codex-resume` and `npm run verify:client-history` | Native and translated streaming passed with Codex CLI 0.180.0 and Claude Code 2.1.193. A separate 120-image-read run produced 121 requests and 40 folds. The existing chat retained its old tool declaration. No subagent was spawned. |
+
+[Diagnosing HTTP 413](docs/guide.md#request-size-and-http-413) · [Model settings and Apply](docs/guide.md#apply-to-codex)
+
+## 2.0.0-rc.2 · Codex integration
+
+Checked on Linux with Node.js 24.18.0 and isolated test homes on December 29, 2026. All upstreams were local fixtures. The operator’s running gateway and real client settings were left in place.
+
+| Check | Observed result |
+| --- | --- |
+| `npm run check`, `npm test`, `npm run verify` | Syntax checks and all 503 tests passed both offline and with loopback TCP enabled. Individual suites can still choose an in-memory transport. |
+| `npm run verify:offline` and loopback smoke | Port selection, restart, onboarding, retry and folding passed. The oversized request went from 338,908 to 228,316 estimated tokens. All 66 saved items were recovered exactly. |
+| `npm run verify:dom` and `npm run verify:browser` | Desktop and mobile passed. Chromium verified profile changes, preview, cancellation, confirmation, backup, idempotent Apply, Undo and key masking. |
+| `npm run verify:clients` | Codex CLI 0.180.0 used the file written by Apply, with no client key supplied via the environment. Native and translated streaming passed for Codex and Claude Code 2.1.193. |
+| `npm run verify:codex-resume` | Codex resumed the same synthetic `custom` chat by ID through the new endpoint. Its previous reply was present. New chats advertised no spawn tool at zero and advertised the tool at one. No subagent was launched. |
+| `npm run verify:client-history` | Using the generated settings, 120 image reads completed in 121 requests. There were 40 folded requests, with 50 quoted pairs and 70 native pairs in the final request. |
+
+**Resume limitation.** In the CLI fixture, the previously created conversation still sent its earlier spawn tool declaration after applying zero. This test checks the declaration and does not invoke the tool. For providers that forbid subagents, restart Codex and start a new chat after applying zero. Existing session data, desktop-specific behavior, provider restrictions and alternate Codex versions can differ. [Setup and recovery](docs/guide.md#apply-to-codex) · [Regression tests](test/v2-codex.test.mjs)
+
+## 2.0.0-rc.1 · Local release candidate
+
+Checked on Linux with Node.js 24.18.0 on December 28, 2026. The gateway ran against disposable local providers with synthetic credentials. The installed CLI checks used isolated settings. No production chat, upstream account or running CC Switch instance was used as a test target.
+
+| Check | Observed result |
+| --- | --- |
+| `npm run check` and `npm test` | Syntax passed. All 493 tests passed, with no skips. |
+| `npm run verify:budget` | 78 focused checks passed. These are included in the full suite. |
+| `npm run verify:offline` | Occupied port, restart, onboarding, retry, direct and intermediary requests, and exact archive content passed in memory. |
+| `npm run verify` | Real loopback TCP startup and delivery checks passed. The full 493-test suite passed again with TCP enabled. Tests that explicitly isolate their transport still ran in memory. |
+| `npm run verify:load` | 288 HTTPS deliveries with eight concurrent clients, 72 retries, 288 folded requests and zero outstanding calls. Half used Preserve text with Auto, half used Standalone TurnSafe. Requires OpenSSL. |
+| `npm run verify:standalone -- /path/to/trusted-standalone` | Both TurnSafe and Combined in Standalone mode matched all 486 expected HTTP bodies across the 80-turn and 60-turn settings. This command loads code from the supplied directory. |
+| `npm run verify:dom` and `npm run verify:browser` | The DOM and Chromium checks passed, including provider edits, routing, activation, pinned keys, history details, keyboard controls, filtering and both anonymized export formats. See [optional test dependencies](docs/guide.md#verify). |
+
+### Installed client checks
+
+The [direct-client fixture](scripts/clients.mjs) launches installed CLIs in a temporary project and checks the generated mock reply, endpoint, local authentication, model mapping and provider usage. It uses ephemeral Codex sessions and bare, non-persistent Claude Code calls. The installed client versions and local capabilities matter. The gateway itself does not require these clients.
+
+| Client | Native upstream | Translated upstream |
+| --- | --- | --- |
+| Codex CLI 0.180.0 | Responses | Chat Completions |
+| Claude Code 2.1.193 | Messages | Responses |
+
+Run `npm run verify:clients` for both clients or append `-- codex` or `-- claude` for just one. Each client exercises its matching provider, a fixed translated protocol and Native conversion to a single OpenAI endpoint. The single-endpoint Codex check leaves the client's search setting at its default. The tests use a generated local key and synthetic usage of 27 input and 6 output tokens per reply.
+
+**Long tool history.** Run `npm run verify:client-history` with a Codex CLI that supports `view_image`. A local mock requests the same tiny generated image 120 times in a single conversation. The client sent 121 requests, with no retries or errors. Windowed folding at 80 with retention of 56 applied on 40 requests. Every step retained the images and matched call/result pairs. At the final step, 50 tool pairs were quoted and 70 stayed native. The local input cap was off for this run. Separate [history tests](test/v2-windowed-gateway.test.mjs) exercise the cap, encrypted records, cache reuse, restarts and edited prefixes.
+
+### Oversized requests and standalone behavior
+
+| Synthetic fixture | Before → after, estimated tokens | Archived records recovered exactly |
+| --- | --- | --- |
+| Direct and simulated intermediary | 338,908 → 228,316 | 66, one deduplicated manifest |
+| Standalone comparison at 80 | 341,951 → 227,666 | 68 |
+| Standalone comparison at 60 | 340,631 → 229,709 | 66 |
+
+The local cap was explicitly set to 230,000 for these cases. It starts off for new managed profiles. Both standalone comparisons also rejected oversized protected input locally. The [wire-format tests](test/v2-wire-budget.test.mjs) check the post-translation estimate, signed native blocks, complete tool groups and archive fidelity. A [fallback test](test/v2-relay-review.test.mjs) checks another model ID against the same cap. Restoring archived text in a test does not automatically put that text back in the conversation.
+
+The 486 comparisons cover 228 requests at 80 and 258 at 60 across the two gateway modes. They compare the initial HTTP bodies for these fixtures. Other modes deliberately use different boundaries. V2 preserves supplied session identifiers, respects provider refusals, and cannot restore data already removed by a client. Actual provider tokenization, access policy, model recall, live compaction, third-party service behavior and installed CC Switch routing still require separate validation. The following sections describe historical V1 checks and defaults.
+
 ## 1.3.1-rc.4 · Activity downloads
 
 On Linux with Node.js 24.18.0, all 218 gateway tests passed in memory and again over loopback TCP. The 49 focused budget tests are included in that count. The local HTTPS test delivered 288 requests across eight clients with 72 retries. The DOM and Chromium checks passed. These checks use synthetic conversations and a simulated provider.

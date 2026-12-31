@@ -3,9 +3,9 @@ import path from 'node:path'
 import os from 'node:os'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 
-// Reuse existing provider profiles, client keys and saved port after the rename.
+// Keep the V2 data directory separate from the running V1 gateway.
 export const defaultDir = () =>
-  path.resolve(process.env.GATEWAY_DATA_DIR || path.join(os.homedir(), '.unified-gateway'))
+  path.resolve(process.env.GATEWAY_DATA_DIR || path.join(os.homedir(), '.turnsafe-gateway-v2'))
 export const newToken = () => randomBytes(24).toString('hex')
 export function same(a, b) {
   if (!a || !b || typeof a !== 'string' || typeof b !== 'string') return false

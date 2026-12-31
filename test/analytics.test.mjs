@@ -67,6 +67,7 @@ test('unknown prices fail closed only when a daily cap is enabled', t => {
   assert.deepEqual(extractUsage(quote), { source: 'provider', input: 3, output: 2 })
   assert.equal(costFor(provider.rates[0], 100, 1000), 0.0082)
   assert.equal(tokenEstimate('四字'), 2)
+  assert.equal(tokenEstimate(Buffer.from('四字')), 2)
 })
 test('unpriced and priced totals never get merged', t => {
   const dir = temp(t),

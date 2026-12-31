@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { check } from './storage.mjs'
 import { knownProviderCode, refused } from './stream.mjs'
+import { reportedEfforts } from '../web/gateway-settings.js'
 
 const transportFailures = new Set(['network', 'timeout', 'upstream_5xx', 'stream'])
 
@@ -68,6 +69,7 @@ export function activity(changed, log, { usage, health } = {}) {
     perProfile = new Map(),
     lastInference = new Map()
   const all = totals()
+  const routing = { failovers: 0, translations: 0, compactions: 0, modelFallbacks: 0, cacheHits: 0 }
   const startedAt = Date.now()
   function begin(req, route, token) {
     const { provider, profile, keyId, revision } = route
@@ -98,9 +100,9 @@ export function activity(changed, log, { usage, health } = {}) {
       tries: 0,
       firstMs: null,
       replyBytes: 0,
-      path: ['/v1/models', '/v1/responses', '/v1/responses/compact', '/v1/chat/completions'].includes(path)
-        ? path
-        : '/v1/other',
+      path: ['/v1/models', '/v1/responses', '/v1/responses/compact', '/v1/chat/completions', '/v1/messages'].includes(path)
+        ? path : /^\/v1(?:beta)?\/models\/[^/]+:(streamGenerateContent|generateContent)$/.test(path)
+          ? '/v1/models/generateContent' : '/v1/other',
       status: 'Reading',
       outcome: 'active',
       timeline: [],
@@ -109,10 +111,19 @@ export function activity(changed, log, { usage, health } = {}) {
       row.timeline.push({ ms: elapsed(), engine, event, ...detail })
       changed()
     }
+    function checkSize(bytes) {
+      if (row.maxBodyBytes && bytes * 100 >= row.maxBodyBytes * 85 && !row.nearBodyLimit) {
+        row.nearBodyLimit = true
+        note('Gateway', 'Warning · at least 85% of request size limit')
+      }
+    }
     const attempts = []
     let hold, lease, attemptUsage, attemptReplyBytes, attemptInput, limitReason, attemptNote
+    let queuedAt
+    let savedThrough = 0
     function saveAttempt() {
-      if (!hold) return
+      if (!hold || row.tries <= savedThrough) return
+      savedThrough = row.tries
       if (attemptUsage) attempts.push(attemptUsage)
       // Explicit client errors without reported usage are refusals. Their
       // JSON error text isn't model output. Preserve earlier billable attempts.
@@ -137,13 +148,14 @@ export function activity(changed, log, { usage, health } = {}) {
         inputEstimate: row.inputEstimate,
         attempts,
       })
+      const prior = row.usage
       row.usage = {
-        source: details.source,
-        input: details.input,
-        output: details.output,
-        usd: details.usd,
-        priced: details.priced,
-        unknownAttempts: details.unknownAttempts,
+        source: prior && prior.source !== details.source ? 'mixed' : details.source,
+        input: (prior?.input ?? 0) + details.input,
+        output: (prior?.output ?? 0) + details.output,
+        usd: prior?.usd === null || details.usd === null ? null : (prior?.usd ?? 0) + details.usd,
+        priced: prior?.priced !== false && details.priced,
+        unknownAttempts: (prior?.unknownAttempts ?? 0) + details.unknownAttempts,
       }
       counts.inputTokens += details.reportedInput
       all.inputTokens += details.reportedInput
@@ -176,6 +188,89 @@ export function activity(changed, log, { usage, health } = {}) {
     inflight.set(row.id, { row, scope })
     note('Gateway', 'Accepted')
     return {
+      upload(bytes, limit) {
+        row.requestBytes = bytes
+        row.maxBodyBytes = limit
+        checkSize(bytes)
+      },
+      bodyLimit({ stage, bytes, limit, partial }) {
+        row.limitSource = stage
+        row.maxBodyBytes = limit
+        if (stage === 'upload') {
+          row.requestBytes = bytes
+          if (partial) row.partialUpload = true
+        } else row.preparedBytes = bytes
+        note('Gateway', stage === 'upload' ? 'Upload exceeds byte limit' : 'Prepared request exceeds byte limit')
+      },
+      rerouted(id) {
+        routing.failovers++
+        row.failoverFrom = id
+        note('Gateway', 'Failover to approved provider')
+      },
+      queued(position) {
+        queuedAt = Date.now()
+        row.status = 'Queued'
+        row.queuePosition = position
+        note('Gateway', 'Queued for provider slot', { position })
+      },
+      admitted() {
+        if (queuedAt == null) return
+        row.queueWaitMs = Math.max(0, Date.now() - queuedAt)
+        note('Gateway', 'Provider slot acquired', { queueWaitMs: row.queueWaitMs })
+        queuedAt = undefined
+      },
+      translation(from, to, webSearchOmitted) {
+        if (row.translated) return
+        routing.translations++
+        row.translated = true
+        row.clientProtocol = from
+        row.upstreamProtocol = to
+        note('Gateway', 'Protocol translated')
+        if (webSearchOmitted) note('Gateway', 'Optional web search omitted')
+      },
+      effort(value) {
+        if (reportedEfforts.includes(value)) row.reasoningEffort = value
+      },
+      fallback() {
+        // Settle the last model's usage before reserving the remaining attempts
+        // at the new model's own rate. A model refusal may carry no usage.
+        saveAttempt()
+        if (hold && attempts.length) commitUsage()
+        else if (hold) usage.cancel(hold)
+        hold = undefined
+        attempts.length = 0
+        routing.modelFallbacks++
+        row.modelFallback = true
+        note('Gateway', 'Model fallback')
+      },
+      compacted(detail) {
+        routing.compactions++
+        if (detail.reused) routing.cacheHits++
+        row.compacted = true
+        row.checkpointReused = detail.reused
+        row.compactionInput = detail.beforeTokens
+        row.compactionOutput = detail.afterTokens
+        note('TurnSafe', detail.reused ? 'Reused provider checkpoint' : 'Provider compacted history', {
+          originalInputTokens: detail.beforeTokens, estimatedInputTokens: detail.afterTokens,
+        })
+      },
+      wireEstimate(estimate, limit, converted) {
+        if (!row.history) return
+        const { budget, reasoning } = row.history
+        const sameEstimate = estimate === budget.estimatedInputTokens
+        budget.estimatedInputTokens = estimate
+        budget.nearLimit = limit !== null && estimate * 100 >= limit * 85
+        budget.blocked = limit !== null && estimate > limit
+        if (converted && reasoning) {
+          reasoning.kept = 0
+          reasoning.olderKept = 0
+          reasoning.translated = true
+          if (budget.encryptedInputTokens !== undefined) budget.encryptedInputTokens = 0
+        }
+        if (!sameEstimate && budget.nearLimit) note('TurnSafe', budget.blocked ? 'Input token limit exceeded' : 'Warning · at least 85% of input limit', {
+          estimatedInputTokens: estimate, maxInputTokens: limit,
+        })
+      },
       model(name) {
         row.model = clean(name, provider, token)
       },
@@ -200,6 +295,7 @@ export function activity(changed, log, { usage, health } = {}) {
         // Several stream events can repeat the same snapshot. Keep only the
         // strongest observation from this attempt, without summing duplicates.
         const current = (row.providerReport ??= {})
+        if (reportedEfforts.includes(report.effort)) current.effort = report.effort
         if (report.compaction) current.compaction = true
         if (report.context) current.context = report.context
         if (report.removed != null && report.removed >= (current.removed ?? 0)) {
@@ -267,6 +363,7 @@ export function activity(changed, log, { usage, health } = {}) {
       },
       history(detail) {
         const previous = row.history
+        if (detail.cacheHit && !previous?.cacheHit) routing.cacheHits++
         row.history = detail
         if (detail.budget?.evictedItems) detail.budget.archiveSaved = false
         if (detail.folded && !previous?.folded) inc('folds')
@@ -299,7 +396,7 @@ export function activity(changed, log, { usage, health } = {}) {
           })
         }
       },
-      attempt(bytes) {
+      attempt(bytes, compactEstimate) {
         if (row.tries) saveAttempt()
         row.tries++
         attemptUsage = null
@@ -324,7 +421,16 @@ export function activity(changed, log, { usage, health } = {}) {
         // Keep one numeric snapshot per attempt. A correction can replace
         // row.history before the preceding attempt's usage is reconciled.
         attemptNote = row.timeline.at(-1)
-        if (row.history?.budget) {
+        if (Number.isSafeInteger(bytes)) {
+          row.preparedBytes = bytes
+          attemptNote.preparedBytes = bytes
+          checkSize(bytes)
+        }
+        if (compactEstimate !== undefined) {
+          attemptNote.estimatedInputTokens = compactEstimate
+          attemptNote.maxInputTokens = row.history?.budget?.maxInputTokens ?? null
+          attemptNote.compactPrefix = true
+        } else if (row.history?.budget) {
           const { originalInputTokens, estimatedInputTokens, encryptedInputTokens, maxInputTokens, evictedItems } =
             row.history.budget
           Object.assign(attemptNote, {
@@ -341,7 +447,7 @@ export function activity(changed, log, { usage, health } = {}) {
         row.lastFailureCause = cause
         inc('retries')
         note(
-          ['context', 'compaction', 'reasoning'].includes(cause) ? 'TurnSafe' : 'RelayDesk',
+          ['context', 'compaction', 'reasoning', 'native_compact'].includes(cause) ? 'TurnSafe' : 'RelayDesk',
           detail || cause,
           { delay, cause }
         )
@@ -357,6 +463,8 @@ export function activity(changed, log, { usage, health } = {}) {
         row.durationMs = elapsed()
         if (limitReason) status = '429 DAILY LIMIT'
         row.status = status
+        if (!row.limitSource && row.history?.budget?.blocked) row.limitSource = 'tokens'
+        if (!row.limitSource && row.providerStatus === 413) row.limitSource = 'provider'
         row.outcome = /^2\d\d /.test(status)
           ? 'delivered'
           : status === 'INCOMPLETE'
@@ -369,7 +477,7 @@ export function activity(changed, log, { usage, health } = {}) {
                   ? 'rejected'
                   : 'failed'
         inc(row.outcome)
-        if (row.outcome === 'delivered' && ['/v1/responses', '/v1/chat/completions'].includes(row.path)) {
+        if (row.outcome === 'delivered' && ['/v1/responses', '/v1/chat/completions', '/v1/messages', '/v1/models/generateContent'].includes(row.path)) {
           lastInference.delete(provider.account)
           lastInference.set(provider.account, Date.now())
           if (lastInference.size > 256) lastInference.delete(lastInference.keys().next().value)
@@ -422,7 +530,7 @@ export function activity(changed, log, { usage, health } = {}) {
     }
     return out
   }
-  return { begin, snapshot, lastDeliveries }
+  return { begin, snapshot, lastDeliveries, routingStats: () => ({ ...routing }) }
 }
 
 // Broadcast bounded snapshots. Slow viewers skip a frame and catch up later.

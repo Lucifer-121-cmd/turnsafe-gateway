@@ -1,116 +1,113 @@
-# TurnSafe Gateway
+# TurnSafe Gateway V2
 
-**One gateway. Reliable delivery. Longer conversations.**
+**2.0.0-rc.4** · [Quick start](#quick-start) · [Operator guide](docs/guide.md) · [Migration](docs/guide.md#migration-and-rollback) · [Test results](VERIFICATION.md) · [MIT](LICENSE)
 
-[![CI](https://github.com/Lucifer-121-cmd/turnsafe-gateway/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Lucifer-121-cmd/turnsafe-gateway/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Lucifer-121-cmd/turnsafe-gateway?color=2057bd)](https://github.com/Lucifer-121-cmd/turnsafe-gateway/releases/latest) [![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-166534)](https://nodejs.org/) [![MIT](https://img.shields.io/badge/license-MIT-334155)](LICENSE)
+Run one local gateway for coding clients. Save provider connections once, switch routes from the browser and inspect each request. TurnSafe handles conversation history. RelayDesk handles delivery. Both run in the same Node.js process. You can connect clients directly or keep CC Switch as an intermediary.
 
-TurnSafe Gateway is a local proxy for coding assistants that use the OpenAI-compatible Responses or Chat Completions APIs. It combines **TurnSafe** history folding with **RelayDesk** streaming retries. Save providers once, connect your client directly or through CC Switch, and see what happened to each request.
+![TurnSafe Gateway V2 dashboard with synthetic traffic, three providers and a five-minute activity chart](docs/dashboard.png)
 
-[Quick start](#quick-start) · [Upgrade from TurnSafe Proxy](#upgrading) · [Operator guide](docs/guide.md) · [Releases](https://github.com/Lucifer-121-cmd/turnsafe-gateway/releases)
-
-> **Local trial · 1.3.1-rc.5 (unreleased)**
->
-> To share a test run, open **Activity**, filter to the requests you need and choose **[Download logs](docs/guide.md#download-logs)** before restarting. The JSON file replaces names with labels and excludes prompts, responses and credentials.
->
-> TurnSafe and Combined enable a cap of **230,000 estimated input tokens** by default. Use **Profiles → Edit → Limit input tokens** to turn it off on profiles that can accept larger requests. When the cap is on, the gateway can fold earlier and move older quotes to a **private plaintext archive**. [See how the limit works](docs/guide.md#input-token-limit).
->
-> To use the old proxy's folding window, choose **TurnSafe** or **Combined**. In **Profiles → Edit**, select **Older history → Standalone TurnSafe** and **Start folding after → 80**. Keep the input cap on at **230000** for a provider with a 250K input ceiling. See the [side-by-side checks](VERIFICATION.md) and [trial instructions](docs/guide.md#standalone-turnsafe).
-
-![TurnSafe Gateway dashboard showing 30 delivered requests, five retries and ten requests with folding on a demo provider](docs/dashboard.png)
-
-*Demo traffic from a local test provider. Times and costs are illustrative.*
+*The screenshot uses mock traffic. [Activity](docs/activity.png) · [Analytics](docs/analytics.png) · [Provider editor](docs/provider.png) · [Routing editor](docs/routing.png) · [Mobile view](docs/mobile-overview.png)*
 
 ## Quick start
 
-Install **Node.js 24 or newer**. The dashboard and fonts ship with the gateway. There are no runtime dependencies to install.
+Use **Node.js 24 or newer**. Run the following commands from the extracted V2 directory or a checkout of V2. Run `npm install` once after cloning.
+
+### Try the dashboard without a provider key
 
 ```sh
-git clone https://github.com/Lucifer-121-cmd/turnsafe-gateway.git
-cd turnsafe-gateway
+npm run demo
+```
+
+Open the private link printed in your terminal. In **Activity**, inspect three examples across four provider rows. The history example quotes 40 of 120 assistant turns. The failover example shows a simulated 503 followed by a successful response on a second provider. The third example translates Chat Completions to Responses and back. The demo uses simulated token counts and separate temporary storage. Press Ctrl+C to remove the demo data, or let the demo stop after 15 minutes.
+
+### Connect your own provider
+
+```sh
 npm start
 ```
 
-For the trial, use the `master` checkout above. The [latest release ZIP](https://github.com/Lucifer-121-cmd/turnsafe-gateway/releases/latest) may have an earlier version. Check the version shown on the dashboard.
+1. Open the **private dashboard link** in the terminal. Run `npm run portal` if you need the link again. Keep it private because it grants administrator access.
+2. In **Overview**, enter the provider name, protocol, API root and upstream key. Click **Fetch models** and choose a model. If the provider has no catalog, enter its exact model ID. A model is required to save.
+3. Choose **Combined** for folding and delivery retries. The initial selection is RelayDesk, which leaves folding off. Save the provider to create its profile and use the shared local client key. New provider forms can create a provider-specific key when a fixed route is preferred.
+4. In **Client setup**, choose your client and copy the local address and shared key. Switch providers through the active profile or a routing pool without changing client credentials. Use **Install in a harness** to apply the gateway connection to Codex, Claude Code, Claude Desktop, Gemini CLI, OpenCode, OpenClaw, Hermes, Pi, MiniMax Code, Kimi Code, DeepSeek Harness, Antigravity, Oh My Pi, WorkBuddy, CodeBuddy CLI, GitHub Copilot CLI, ZCode, Qoder CLI, Step Code or Grok Build. Codex also keeps its dedicated settings panel for model, context, auto-compact and subagent preferences.
+5. Use a short, non-sensitive trial request. **Test inference** asks for confirmation before sending a potentially billable request. Open **Activity** for the attempt timeline, token counts, cost estimates and **History**.
 
-1. Open the **private dashboard link** printed in your terminal. Run `npm run portal` in a second terminal if you need the link again. Keep it private.
-2. Enter a provider name, API root such as `https://api.example.com/v1`, and provider key. Pick the endpoints your provider supports. Choose **Combined** for both engines and click **Save provider**.
-3. In **Client setup**, copy the **local client key** and base URL into your coding assistant or CC Switch. Use the model ID your provider accepts. Keep the provider key in the gateway.
-4. Send a request and open **Activity**. Click its row to see each attempt, the outcome, and how much history changed. The optional **Test inference** sends a real request and can incur charges.
+The default API base is `http://127.0.0.1:20570/v1`. An interactive launch prompts for another port if the preferred one is busy and saves the new port after startup succeeds. Use the address in **Client setup**. Edit a saved provider under **Providers & routing**. Re-enter the upstream key if you change its URL.
 
-The default base URL is `http://127.0.0.1:20570/v1`. If the port is busy, enter another port at the prompt. The gateway remembers it. Use the address shown in **Client setup** after a change.
+### Request limits
+
+Open **Request limits** in the dashboard to save the maximum request size and shared buffer. The default is **128 MiB per request** and **256 MiB shared**. Use the **Large chats** preset for **256 MiB per request** and **1 GiB shared**, or enter custom values up to 512 MiB per request and 4 GiB shared. Launch flags override saved values for that run.
+
+The byte limit is separate from the optional TurnSafe token limit. Requests already in progress keep their original limits.
+
+### Apply to Codex
+
+Choose **Client setup → Codex → Edit model settings** to select a model and adjust **Context window** (1,000,000 tokens) and **Auto-compact at** (950,000 tokens). The threshold must be below the window. Save the provider, then review the values in **Client setup**. The gateway writes these values only when you confirm **Apply to Codex**. Use sizes the model supports.
+
+The subagent limit defaults to **0** for new chats. A positive limit counts child agents separately from the main chat. Save any limit change, select **Apply to Codex**, review the destination and confirm. Restart Codex. Resumed chats may still carry the tools they started with.
+
+The gateway updates the top-level `model`, `model_context_window` and `model_auto_compact_token_limit` settings, sets `model_provider = "custom"`, replaces the `[model_providers.custom]` table and saves the selected local client key in plaintext. It backs up the previous file beside `config.toml`. Apply affects Codex on the gateway computer. The demo cannot write client settings. [View the setup panel](docs/codex-integration.png).
+
+### Install in a harness
+
+In **Client setup**, choose a target under **Install in a harness**, review the detected config path and confirm. TurnSafe writes on the machine running the gateway, so the same dashboard can manage a headless server through an SSH-forwarded port. Codex, Claude Code, Claude Desktop, Gemini CLI, OpenCode, OpenClaw, Hermes, Pi, MiniMax Code, Kimi Code, DeepSeek Harness, Antigravity, Oh My Pi, WorkBuddy, CodeBuddy CLI, GitHub Copilot CLI, ZCode, Qoder CLI, Step Code and Grok Build are available in the same selector. Each target shows its protocol, and targets without a compatible route are disabled.
+
+The target receives the local gateway address, selected model and generated TurnSafe client key. The upstream provider key stays in TurnSafe. Existing configuration values are retained, and every replaced file is backed up before replacement. Writes use CC Switch-compatible atomic replacement and follow a configured file symlink while keeping the symlink in place. JSON, YAML and TOML formatting and comments may be normalized. Claude Desktop and DeepSeek Harness update their related profile files together. Step Code updates its provider catalog and default selection together. Use a shared model across every eligible provider in a routing pool, or use a pinned key when the models differ. Restart a harness if it does not reload its settings automatically.
 
 ## Choose a mode per profile
 
-| Mode | What happens to a request | When to choose it |
+| Mode | History | Delivery |
 | --- | --- | --- |
-| **RelayDesk** | Keeps the original body and retries eligible temporary failures before output starts. | Streams sometimes drop or the provider returns temporary errors. |
-| **TurnSafe** | Converts older supported turns to quoted history while keeping recent messages and linked tool results together. | Your provider limits how many structured turns it accepts. |
-| **Combined** | Prepares history and handles delivery within one shared attempt budget. | You need both protections on a single route. |
+| RelayDesk | No local folding or input token cap | Retry eligible temporary failures |
+| TurnSafe | Apply history settings and optional cap | Only eligible history corrections and opted-in recovery |
+| Combined | Apply the same TurnSafe settings | Share an attempt budget across recovery and eligible delivery retries |
 
-New providers default to RelayDesk. Profiles default to **three total attempts**. Once output reaches the client, the gateway stops retrying. The provider may still bill an interrupted attempt. Set attempts to one to disable replays.
+A new profile allows three attempts in total. Retrying can incur charges. Use one attempt to disable gateway replays. Delivery stops retrying once output has reached the client. A hard provider refusal, session limit or exhausted quota ends the request.
 
 ## How requests travel
 
-```text
-Coding assistant ───────────────┐
-                                ├── TurnSafe Gateway /v1 ── Selected provider
-Coding assistant ── CC Switch ──┘           │
-                                      Active or pinned profile
-                                      TurnSafe history handling
-                                      RelayDesk delivery
-                                      Local dashboard
-```
-
-Both engines run inside one process. A key that follows the active profile lets you switch providers centrally. A pinned key stays on one profile. Each request goes to one provider. Review the destination before switching because the next request can include the conversation so far.
-
-- **Providers** lets you edit a saved name, URL or key. A URL change requires re-entering the provider key.
-- **Activity** shows retries, timing, estimated costs and history details. **Sessions** shows how many requests needed folding.
-- **Profiles** lets you set the history window, input token limit, retry budget, concurrency and estimated daily spending limit.
-
-See [direct client and CC Switch setup](docs/guide.md#connect-a-client), [API routes](docs/guide.md#api-routes) and [provider settings](docs/guide.md#connect-a-provider).
+- **Manual** uses the active profile. A pinned key always uses its assigned profile. The first key normally follows the selected route. Additional provider keys normally start pinned.
+- **Automatic routing** uses only profiles you select. Choose priority failover, round robin, weighted routing or least latency. Every selected destination could receive the conversation. [Review affinity and provider-managed state](docs/guide.md#automatic-routing) before enabling a pool.
+- **Endpoint conversion** works in both directions among Responses, Chat Completions, Anthropic Messages and Google Generate Content for supported JSON and streaming requests. In **Providers & routing**, choose the API the provider offers and enable **Convert all client formats**. For a Chat-only service, choose **OpenAI Chat Completions** and keep Codex on Responses. [Routing examples and limitations](docs/guide.md#provider-protocols-and-models).
+- **Model rules** support exact aliases, ordered fallback models and an optional reasoning effort override. Activity distinguishes the requested effort from a value explicitly reported by the provider.
 
 ## How much history reaches the provider?
 
-**Profiles → Edit → Limit input tokens** sets whether one TurnSafe or Combined profile enforces the local cap. With the switch on, **Maximum input tokens** accepts 1 to 240,000. A blank field uses the gateway default, normally 230,000. Set `TURNSAFE_MAX_INPUT_TOKENS` at launch to change the default. With the switch off, Activity still reports estimates and the profile keeps its normal turn folding.
+New folding profiles start with **Classic**, **80 turns**, **Preserve text**, **Stable**, and **Limit input tokens off**. Edit these under **Profiles**. TurnSafe checks the first full request of a resumed conversation. A new conversation can have zero model turns. Assistant replies and tool calls count. User messages do not.
 
-Open **Activity → Request details → History** to compare the estimate before and after archiving with the provider's input count when available. The gateway warns at 85%. It blocks an attempt if protected content still exceeds the cap (HTTP 413) or if it cannot save the archive (HTTP 507). Archived messages stay on disk until you remove them. The gateway never automatically adds them back. [Read the details](docs/guide.md#input-token-limit).
-
-## What does 189 → 80 mean?
-
-For this example, the client sent **189** assistant replies and tool calls. TurnSafe kept **80** in their original form and represented **109** as quoted history. A new chat can show **0 → 0**. TurnSafe checks the history on each request, including a resumed chat.
-
-<details>
-<summary>See the history report and encrypted reasoning settings</summary>
-
-| Activity → Request details → History | Profiles → Older history |
+| Strategy | Example with a simple sequence of replies |
 | --- | --- |
-| ![History report for a demo request with 109 folded turns](docs/history-folded.png) | ![Profile editor showing Stable reasoning and optional provider compaction](docs/reasoning-settings.png) |
+| Classic | With Stable on Responses, crossing 80 quotes eight older turns. The next seven requests can reuse that boundary. |
+| Windowed | With a threshold of 80 and retention of 56, turn 81 quotes 25 turns. At turn 106, another 25 become eligible. |
+| Maximal | Fold eligible older groups on every request while protecting the latest exchange, current prompt, instructions and pending calls. |
 
-</details>
+**Older history** controls the representation. Preserve text quotes supported older content with labels. Standalone TurnSafe uses the legacy window that also counts reasoning items and tool lists. Compact can shorten text. Tool groups and protected records can shift any boundary. [Read about the strategies](docs/guide.md#folding-strategies).
 
-With **Preserve text** and **Auto**, TurnSafe forwards client-supplied encrypted reasoning items intact on supported Responses requests. The [compatibility policy](docs/guide.md#encrypted-reasoning-in-responses) describes when older items can fall back to summaries. A local count cannot prove that a provider reused them.
+**Seeing HTTP 413 with the token limit off?** The gateway checks the uploaded request before folding. Large history, encrypted reasoning and attachments can reach the separate byte ceiling. V2 now accepts **128 MiB** per request by default, up from 32 MiB. **Activity** identifies upload size, prepared size, local token limit or provider refusal. [Request size and HTTP 413](docs/guide.md#request-size-and-http-413)
 
-Folding changes how the model sees older content. It cannot recover material removed by client compaction, guarantee a smaller token count, or override a provider's session and quota limits. [Learn how to read History](docs/guide.md#reading-history).
+**Limit input tokens** is optional per profile. When enabled, it defaults to **230,000 estimated input tokens**. TurnSafe estimates the assembled request, warns at 85%, and saves eligible older quotes to a private **plaintext** archive before removing them. The remaining request includes a count. A protected request that still exceeds the cap returns HTTP 413 locally. A failed archive save returns HTTP 507. Actual provider tokenization can differ. [Input limits and archive recovery](docs/guide.md#input-token-limit)
+
+### What does 189 → 80 mean?
+
+In [this example](docs/history-folded.png), the client sent 189 turns. The gateway retained 80 in native form and represented 109 as quoted history. **Session requests folded** counts requests where folding happened. The same old turns can appear in many requests. A provider can maintain its own counter. [Reading History](docs/guide.md#reading-history) explains what each number measures.
+
+Encrypted reasoning is opaque. Compatible Responses requests can preserve supplied encrypted items. A protocol change can omit them. Client compaction can remove earlier records before the gateway sees them. No setting guarantees recall. Optional [provider compaction](docs/guide.md#optional-provider-compaction) uses a supported provider operation and may cost extra.
 
 ## Upgrading
 
-| Your current installation | What to do |
-| --- | --- |
-| **TurnSafe Proxy 0.x** | The original code and instructions remain on [`legacy`](https://github.com/Lucifer-121-cmd/turnsafe-gateway/tree/legacy). The new app uses Node.js 24+, defaults to port `20570` instead of `20128`, and preserves provider session IDs. Add a provider in the dashboard or use `npm start -- --turnsafe-env` with the [required environment settings](docs/guide.md#migration-and-rollback). |
-| **RelayDesk Proxy** | [Preview an import](docs/guide.md#migration-and-rollback) before applying it. Imported profiles start in RelayDesk mode. |
-| **Unified Gateway** | Stop the old process after active requests finish and start this checkout using the same data directory. The existing `~/.unified-gateway` path, client keys, saved port, backups and keyring identifiers still work. |
-
-For a clone of the original repository, update the remote before your next pull.
+V2 keeps its settings in `~/.turnsafe-gateway-v2`. Keep V1 in its own directory. To run V2 alongside a V1 installation, choose a different port and specify the V2 data directory explicitly.
 
 ```sh
-git remote set-url origin https://github.com/Lucifer-121-cmd/turnsafe-gateway.git
+npm start -- --data-dir "$HOME/.turnsafe-gateway-v2" --port 20571
 ```
 
-See [migration and rollback](docs/guide.md#migration-and-rollback) for a side-by-side trial and differences from the old proxy.
+- [Copy V1 providers and keys](docs/guide.md#copy-saved-v1-settings-with-an-encrypted-backup) with a passphrase-encrypted backup. Preview the restore before applying it. A restore replaces V2 settings and can reactivate old keys.
+- [Import RelayDesk or add the legacy environment profile](docs/guide.md#earlier-proxies-and-environment-profiles). Keep older services and their data separate.
+- Leave your current client route in place until the new one is verified. A client can keep using its existing route while you try the demo.
 
 ## Privacy and verification
 
-The gateway listens on loopback. Requests go to the provider you select. **Credentials are stored in a private plaintext file by default.** Linux users can [enable keyring protection](docs/guide.md#protecting-credentials). Keep administrative links, data files and backups out of source control.
+The gateway listens on loopback. Credentials are private plaintext by default. Linux users can opt into [Secret Service](docs/guide.md#protecting-credentials). The optional encrypted fold cache stores its key beside its entries. Input-limit archives remain plaintext. **Activity → Download logs** exports the visible rows with names replaced by per-file labels. **Analytics → Export CSV** saves a filtered provider or model breakdown with generated labels. Full JSONL includes names and model IDs. Review any export before sharing it.
 
 ```sh
 npm run check
@@ -121,14 +118,10 @@ npm run verify
 npm run verify:load
 ```
 
-The checks use disposable data and synthetic providers. The load test requires OpenSSL. See [verification results](VERIFICATION.md), the [security policy](SECURITY.md) and the [changelog](CHANGELOG.md).
-
-With a trusted copy of the 0.1.0 source, run `npm run verify:standalone -- /path/to/original-turnsafe` to compare the HTTP bodies sent by both gateway modes against the original. This loads JavaScript from that directory and directs all test requests to a temporary local server.
-
-For the separate standalone proxy, [apply its optional patch](VERIFICATION.md#standalone-proxy-patch) to a fresh copy of the legacy revision. The gateway already includes its own folding and input checks.
+The last two checks use loopback sockets. The load test also needs OpenSSL. [Verification](VERIFICATION.md) covers optional direct CLI, browser and legacy checks. See [security notes](SECURITY.md) and the [changelog](CHANGELOG.md) for operational limits.
 
 ## License and credits
 
-The estimator uses a small [MIT-licensed subset of gpt-tokenizer 3.4.0 encoding data](src/word-ranks.json). [Rebuild the table](scripts/build-word-ranks.cjs) from a local copy of that package if needed.
+[MIT](LICENSE) © 2026 Lucifer-121-cmd. TurnSafe Gateway brings together [TurnSafe Proxy](https://github.com/Lucifer-121-cmd/turnsafe-gateway/tree/legacy) and [RelayDesk Proxy](https://github.com/Lucifer-121-cmd/relaydesk_proxy). [Codex Session Filter](https://github.com/nayumiDEV/Codex-Session-Filter) inspired the V2 dashboard, routing and history options. This is an independent Node.js implementation. The package includes no third-party proxy executable, system tray, updater or background client database repair service.
 
-[MIT](LICENSE) © 2026 Lucifer-121-cmd. TurnSafe Gateway brings together [TurnSafe Proxy](https://github.com/Lucifer-121-cmd/turnsafe-gateway/tree/legacy) and [RelayDesk Proxy](https://github.com/Lucifer-121-cmd/relaydesk_proxy). The [Tabler icons](web/tabler-LICENSE.txt) and [bundled fonts](web/fonts) retain their original licenses. This independent project has no affiliation with the clients or providers it supports.
+The settings editor bundles the parser from [toml-eslint-parser 0.10.0](https://github.com/ota-meshi/toml-eslint-parser) under its [MIT license](licenses/toml-eslint-parser.txt). The estimator uses a [subset of gpt-tokenizer 3.4.0 encoding data](src/word-ranks.json). [Rebuild instructions](scripts/build-word-ranks.cjs), [Tabler icon license](web/tabler-LICENSE.txt) and [font licenses](web/fonts) are included.

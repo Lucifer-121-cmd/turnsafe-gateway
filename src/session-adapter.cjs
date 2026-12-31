@@ -43,6 +43,8 @@ const FOLD_STYLES = new Set(['lossless', 'standalone', 'compact'])
 const STATE_ITEMS = new Set([
   'compaction',
   'compaction_trigger',
+  'context_compaction',
+  'agent_message',
   'configuration_update',
   'additional_tools',
   'item_reference',
@@ -52,8 +54,35 @@ const encryptedReasoning = item =>
   item?.type === 'reasoning' &&
   typeof item.encrypted_content === 'string' &&
   item.encrypted_content.length > 0
-const nativeState = item =>
-  STATE_ITEMS.has(item?.type) || (item?.type !== 'reasoning' && !!item?.encrypted_content)
+// A native item can contain a second protocol inside a tool result, an
+// agent message, or metadata. Keep the whole interval native when a generic
+// text conversion would expose a nested opaque record or detach a tool use.
+const nestedControls = new Set([
+  'reasoning', 'thinking', 'redacted_thinking', 'signed_thinking', 'encrypted_content', 'tool_use', 'tool_result',
+])
+function nativeState(item, conservative) {
+  if (!item || typeof item !== 'object') return false
+  if (item.type === 'reasoning' && !item.role) return false
+  const pending = [item]
+  while (pending.length) {
+    const value = pending.pop()
+    if (STATE_ITEMS.has(value.type) || nestedControls.has(value.type) ||
+        value.encrypted_content || value.encryptedContent || value.thoughtSignature || value.thought_signature) return true
+    if (conservative && (value.type === 'input_video' || value.type === 'video' ||
+        value.type === 'document' || value.inlineData || value.fileData)) return true
+    for (const key of Object.keys(value)) {
+      const child = value[key]
+      if (!child || typeof child !== 'object') continue
+      // The legacy interpreter transcript selects only explicit text/log
+      // fields, never the surrounding outputs or their provider attributes.
+      if (!conservative && value === item && item.type === 'code_interpreter_call' && key === 'outputs') continue
+      if (Array.isArray(child)) {
+        for (const part of child) if (part && typeof part === 'object') pending.push(part)
+      } else pending.push(child)
+    }
+  }
+  return false
+}
 
 function reservedKey(key) {
   return key === '__proto__' || key === 'prototype' || key === 'constructor'
@@ -247,14 +276,41 @@ function textPart(text, responsesInput) {
   return responsesInput ? { type: 'input_text', text } : { type: 'text', text }
 }
 
-function imagePart(url, responsesInput) {
-  return responsesInput ? { type: 'input_image', image_url: url } : { type: 'image_url', image_url: { url } }
+function imagePart(url, responsesInput, detail) {
+  const options = typeof detail === 'string' ? { detail } : {}
+  return responsesInput
+    ? { type: 'input_image', image_url: url, ...options }
+    : { type: 'image_url', image_url: { url, ...options } }
+}
+
+// Keep file bytes in a native attachment, never in a text quote. Chat nests
+// file fields and Responses expects them directly on the part. Only carry
+// input fields, not provider-specific metadata or output annotations.
+function filePart(part, responsesInput) {
+  const source = part.file ?? part
+  const nonempty = value => typeof value === 'string' && !!value.trim()
+  let file
+  if (nonempty(source.file_id)) file = { file_id: source.file_id }
+  else if (nonempty(source.file_data) && nonempty(source.filename))
+    file = { filename: source.filename, file_data: source.file_data }
+  else if (responsesInput && nonempty(source.file_url)) file = { file_url: source.file_url }
+  if (!file) return null
+  return responsesInput ? { type: 'input_file', ...file } : { type: 'file', file }
+}
+
+function audioPart(part) {
+  const source = part.input_audio ?? part.audio ?? part
+  const { data, format } = source
+  if (typeof data === 'string' && data && ['mp3', 'wav'].includes(format))
+    return { type: 'input_audio', input_audio: { data, format } }
+  return null
 }
 
 function imageUrlOf(part) {
   if (typeof part.image_url === 'string') return part.image_url
   if (part.image_url && typeof part.image_url.url === 'string') return part.image_url.url
   if (typeof part.url === 'string') return part.url
+  if (typeof part.source?.url === 'string') return part.source.url
   if (typeof part.source?.data === 'string')
     return `data:${part.source.media_type || 'image/png'};base64,${part.source.data}`
   return null
@@ -270,16 +326,16 @@ function carryParts(parts, responsesInput, out, audit) {
     }
     if (!part || typeof part !== 'object') continue
     const type = String(part.type || '')
-    if (type === 'input_image' || type === 'image_url' || type === 'image') {
+    if (['input_image', 'image_url', 'image', 'computer_screenshot'].includes(type)) {
       const url = imageUrlOf(part)
       if (url) {
         if (audit) audit.mediaKept++
-        out.push(imagePart(url, responsesInput))
+        out.push(imagePart(url, responsesInput, part.detail ?? part.image_url?.detail))
       } else if (typeof part.file_id === 'string') {
         if (audit) audit.mediaKept++
         out.push(
           responsesInput
-            ? { type: 'input_image', file_id: part.file_id }
+            ? { type: 'input_image', file_id: part.file_id, ...(typeof part.detail === 'string' && { detail: part.detail }) }
             : textPart('[image reference: ' + part.file_id + ']', responsesInput)
         )
       } else {
@@ -297,9 +353,10 @@ function carryParts(parts, responsesInput, out, audit) {
       continue
     }
     if (type === 'input_file' || type === 'file') {
-      if (typeof part.file_id === 'string' && part.file_id) {
+      const file = filePart(part, responsesInput)
+      if (file) {
         if (audit) audit.mediaKept++
-        out.push({ ...part })
+        out.push(file)
       } else {
         if (audit) audit.mediaOmitted++
         out.push(textPart(`[${type} omitted from older turn: inline payload not replayable]`, responsesInput))
@@ -307,6 +364,12 @@ function carryParts(parts, responsesInput, out, audit) {
       continue
     }
     if (type === 'input_audio' || type === 'audio') {
+      const audio = audioPart(part)
+      if (audio) {
+        if (audit) audit.mediaKept++
+        out.push(audio)
+        continue
+      }
       if (audit) audit.mediaOmitted++
       out.push(
         textPart('[audio omitted from older turn: not replayable across role conversion]', responsesInput)
@@ -394,8 +457,14 @@ function convertItemToUser(item, responsesInput, audit, standalone = false) {
     if (typeof item.refusal === 'string')
       carried.push(textPart('[assistant refusal] ' + item.refusal, responsesInput))
     if (item.audio) {
-      if (audit) audit.mediaOmitted++
-      carried.push(textPart('[audio omitted from older turn]', responsesInput))
+      const audio = audioPart(item)
+      if (audio) {
+        if (audit) audit.mediaKept++
+        carried.push(audio)
+      } else {
+        if (audit) audit.mediaOmitted++
+        carried.push(textPart('[audio omitted from older turn]', responsesInput))
+      }
     }
     if (carried.length) {
       // Prefix the first text part with the attribution label, keep the rest.
@@ -469,9 +538,11 @@ function convertItemToUser(item, responsesInput, audit, standalone = false) {
     const nameTag = item.name ? `:${safeLabel(item.name, '')}` : ''
     const header = `[earlier tool output${nameTag}${id ? ` (${safeLabel(id, '')})` : ''}]`
     const raw = item.output !== undefined ? item.output : item.content
-    const carried = carryParts(Array.isArray(raw) ? raw : undefined, responsesInput, [], audit)
+    const media = ['input_file', 'file', 'input_image', 'image', 'image_url', 'computer_screenshot', 'input_audio', 'audio']
+    const singlePart = media.includes(raw?.type)
+    const carried = carryParts(singlePart ? [raw] : raw, responsesInput, [], audit)
     if (typeof raw === 'string') carried.unshift(textPart(raw, responsesInput))
-    else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    else if (raw && typeof raw === 'object' && !Array.isArray(raw) && !singlePart) {
       try {
         carried.unshift(textPart(JSON.stringify(raw), responsesInput))
       } catch {
@@ -548,41 +619,18 @@ function losslessMessage(converted, marker) {
   return { role: 'user', content }
 }
 
-function splitTurns(list) {
-  const segments = []
-  let current = null
-  const flush = () => {
-    if (current) segments.push(current)
-    current = null
-  }
-  for (let index = 0; index < list.length; index++) {
-    const item = list[index]
-    if (isProtectedInstruction(item)) {
-      flush()
-      segments.push({ items: [item], indices: [index], modelTurn: false, protected: true })
-      continue
-    }
-    if (isUserItem(item)) {
-      flush()
-      current = { items: [item], indices: [index], modelTurn: false, protected: false }
-      continue
-    }
-    if (!current) current = { items: [], indices: [], modelTurn: false, protected: false }
-    current.items.push(item)
-    current.indices.push(index)
-    if (isModelItem(item) || isToolOutput(item)) current.modelTurn = true
-  }
-  flush()
-  let turn = 0
-  for (const segment of segments) {
-    if (segment.modelTurn) segment.turn = ++turn
-    else segment.turn = null
-  }
-  return { segments, total: turn }
-}
-
+// Count conversation segments without allocating a second copy of each
+// item and index. This also keeps the common below-threshold path cheap.
 function countModelTurns(list) {
-  return splitTurns(list).total
+  let total = 0, counted = false
+  for (const item of list) {
+    if (isUserItem(item) || isProtectedInstruction(item)) counted = false
+    else if (!counted && (isModelItem(item) || isToolOutput(item))) {
+      counted = true
+      total++
+    }
+  }
+  return total
 }
 
 // A local count. A provider may count a different set of items or retain state.
@@ -611,7 +659,19 @@ function historyShape(items) {
 // A cut between a call and a result invalidates the native tail. Group
 // overlapping intervals by ID, including parallel and interleaved results.
 // If a pair cannot be identified safely, preserve the surrounding history.
-function groupItems(list, standalone = false) {
+// A tool that expects an external result may still be in progress. Hosted
+// tools (search, code interpreter, etc.) can return a self-contained item.
+const externalCalls = new Map([
+  ['function_call', 'function_call_output'],
+  ['custom_tool_call', 'custom_tool_call_output'],
+  ['local_shell_call', 'local_shell_call_output'],
+  ['shell_call', 'shell_call_output'],
+  ['computer_call', 'computer_call_output'],
+  ['apply_patch_call', 'apply_patch_call_output'],
+  ['tool_search_call', 'tool_search_output'],
+  ['mcp_approval_request', 'mcp_approval_response'],
+])
+function groupItems(list, standalone = false, completedOnly = false) {
   const calls = new Map(),
     functions = new Map(),
     ends = new Map(),
@@ -639,6 +699,7 @@ function groupItems(list, standalone = false) {
     // once its result arrives, including across a protected instruction.
     if (item?.role === 'assistant' && item.function_call)
       register(item.function_call.name, { index: i }, functions)
+    if (completedOnly && externalCalls.has(item?.type) && !(item.call_id || item.id)) ambiguous.add(i)
     if (isToolCall(item) && (item.call_id || item.id)) {
       const entry = { index: i }
       register(item.call_id || item.id, entry)
@@ -654,6 +715,8 @@ function groupItems(list, standalone = false) {
         const previous = list[i - 1]
         if (!id && (isToolCall(previous) || previous?.tool_calls)) ambiguous.add(i - 1)
       } else {
+        const outputType = externalCalls.get(list[entry.index]?.type)
+        if (completedOnly && outputType && item.type !== outputType) ambiguous.add(entry.index)
         ends.set(entry.index, i)
         if (!entry.conflict) entry.resolved = true
       }
@@ -661,8 +724,12 @@ function groupItems(list, standalone = false) {
   }
   for (const { index, resolved } of functions.values()) if (!resolved) ambiguous.add(index)
   // A result for one nested call cannot complete its siblings.
-  for (const { index, resolved } of calls.values())
-    if (!resolved && ends.has(index)) ambiguous.add(index)
+  for (const { index, resolved } of calls.values()) {
+    const item = list[index]
+    const unfinished = completedOnly && (item?.tool_calls || externalCalls.has(item?.type) ||
+      (isToolCall(item) && !TOOL_CALL_TYPES.has(item.type)))
+    if (!resolved && (ends.has(index) || unfinished)) ambiguous.add(index)
+  }
   const groups = []
   for (let start = 0; start < list.length; ) {
     let end = start,
@@ -742,6 +809,46 @@ function stableTarget(before, cap) {
   return before - Math.ceil((before - cap) / step) * step
 }
 
+function foldOptions(keepTurns, profile = {}) {
+  const cap = Math.max(MIN_NATIVE_TURNS, Number.isSafeInteger(keepTurns) ? keepTurns : 80)
+  const retain = Number.isSafeInteger(profile.retainTurns) ? profile.retainTurns : Math.floor(cap * 7 / 10)
+  return {
+    foldStrategy: ['windowed', 'maximal'].includes(profile.foldStrategy) ? profile.foldStrategy : 'classic',
+    retainTurns: Math.min(cap, Math.max(MIN_NATIVE_TURNS, retain)),
+  }
+}
+
+// Window boundaries are a pure function of this request. A resumed or
+// branched conversation never depends on another request's counters.
+function windowTarget(before, cap, retain) {
+  const step = cap - retain + 1
+  return retain + ((before - cap - 1) % step)
+}
+
+// Hash both content and group boundaries. A later tool result or a change
+// to which user is active can change the interpretation of an old prefix.
+// Compact combines groups, so a longer prefix needs a fresh final archive.
+function prefixPlan(cache, groups, count, compact) {
+  if (!cache) return {}
+  const previous = cache.read()
+  const digest = crypto.createHash('sha256')
+  let hit
+  for (let i = 0; i < count; i++) {
+    const { protected: keep, items } = groups[i]
+    digest.update(JSON.stringify([keep, items]))
+    if (i + 1 === previous?.count && (!compact || previous.count === count) &&
+        digest.copy().digest('hex') === previous.digest) hit = previous
+  }
+  const hash = digest.digest('hex')
+  // Store only generated quote messages. All original native items, including
+  // the selected encrypted reasoning, come from the current request on a hit.
+  const quotes = hit?.quotes ?? []
+  const save = hit?.count === count ? undefined : (audit, marked) => {
+    if (quotes.length) cache.write({ count, digest: hash, quotes, audit, marked })
+  }
+  return { hit, quotes, save }
+}
+
 function foldExcessModelTurns(
   body,
   keepTurns = 80,
@@ -749,7 +856,8 @@ function foldExcessModelTurns(
   style = 'lossless',
   policy = 'auto',
   rejectedIndex,
-  summarizeThrough = -1
+  summarizeThrough = -1,
+  options = {}
 ) {
   const field = getTurnField(body)
   if (!field) return { body, folded: 0, remaining: 0, total: 0, providerTurns: 0 }
@@ -758,35 +866,58 @@ function foldExcessModelTurns(
   const before = providerTurnCount(list)
   const requested = Number.isInteger(keepTurns) && keepTurns > 0 ? keepTurns : 0
   const budgetCap = Math.max(requested, MIN_NATIVE_TURNS)
-  if (before <= budgetCap) {
-    return { body, folded: 0, remaining: total, total, providerTurns: before }
+  const { foldStrategy, retainTurns } = foldOptions(budgetCap, options)
+  const maximal = foldStrategy === 'maximal'
+  if (!maximal && before <= budgetCap) {
+    return { body, folded: 0, remaining: total, total, providerTurns: before, target: budgetCap, protectedGroups: 0 }
   }
-
   const responsesInput = field === 'input'
   const useCompact = style === 'compact'
   const standalone = style === 'standalone'
   const preserve = responsesInput && !useCompact && !standalone && policy !== 'summaries'
-  const target = preserve && policy === 'stable' ? stableTarget(before, budgetCap) : budgetCap
-  const groups = groupItems(list, standalone)
-  if (responsesInput) {
-    for (const group of groups) {
-      if (group.items.some(nativeState)) group.protected = true
+  const groups = groupItems(list, standalone, foldStrategy !== 'classic')
+  for (const group of groups) {
+    if (group.items.some(item => nativeState(item, foldStrategy !== 'classic'))) group.protected = true
+    if (foldStrategy !== 'classic' && group.items.some(item =>
+      (item?.status != null && item.status !== 'completed') ||
+      (item?.role === 'assistant' && item.type && item.type !== 'message') ||
+      (item?.type === 'image_generation_call' && item.result) ||
+      (isToolCall(item) && !TOOL_CALL_TYPES.has(item.type) && !externalCalls.has(item.type)) ||
+      (!isUserItem(item) && !isModelItem(item) && !isToolOutput(item))
+    )) group.protected = true
+  }
+  let target = budgetCap
+  let cutIndex = 0
+  if (maximal) {
+    // The most recent transaction, including interleaved calls and all
+    // results, stays native even when a new user request follows it.
+    cutIndex = Math.max(0, groups.findLastIndex(group => group.cost > 0))
+    target = groups[cutIndex]?.cost ?? 0
+    if (groups[cutIndex]) groups[cutIndex].protected = true
+    // Adjacent reasoning belongs to the transaction that follows. It is
+    // never an older record eligible for summary or compatibility retry.
+    while (cutIndex && groups[cutIndex - 1].items.every(item => item?.type === 'reasoning')) cutIndex--
+  } else {
+    if (!options.fixedTarget) {
+      if (foldStrategy === 'windowed') target = windowTarget(before, budgetCap, retainTurns)
+      else if (preserve && policy === 'stable') target = stableTarget(before, budgetCap)
+    }
+    // Reserve protected groups up front so a protected older call doesn't
+    // silently exceed the cap. Reasoning cannot consume the last four turns.
+    let charged = groups.reduce((sum, group) => sum + (group.protected ? group.budgetCost : 0), 0)
+    let kept = 0
+    cutIndex = groups.length
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const group = groups[i]
+      const extra = group.protected ? 0 : group.budgetCost
+      if (charged + extra > target && kept >= MIN_NATIVE_TURNS) break
+      charged += extra
+      kept += group.cost
+      cutIndex = i
     }
   }
-  // Protected groups remain native on either side of the cut. Reserve their
-  // cost up front so a protected older call doesn't silently exceed the cap.
-  let charged = groups.reduce((sum, group) => sum + (group.protected ? group.budgetCost : 0), 0)
-  let kept = 0,
-    cutIndex = groups.length
-  for (let i = groups.length - 1; i >= 0; i--) {
-    const group = groups[i]
-    const extra = group.protected ? 0 : group.budgetCost
-    if (charged + extra > target && kept >= MIN_NATIVE_TURNS) break
-    charged += extra
-    // Reasoning alone cannot satisfy the minimum number of replies/calls.
-    kept += group.cost
-    cutIndex = i
-  }
+  const protectedGroups = groups.reduce((sum, group) => sum + Number(group.protected), 0)
+  if (!cutIndex) return { body, folded: 0, remaining: total, total, providerTurns: before, target, protectedGroups }
 
   // These positions are request-local and never leave the history engine.
   // They distinguish rejections of older items from errors in the native tail.
@@ -810,15 +941,25 @@ function foldExcessModelTurns(
     shortenedArchives: 0,
     fallbackItems: 0,
   }
+  const { hit, quotes, save } = prefixPlan(options.cache, groups, cutIndex, useCompact)
+  const cachedItems = hit?.quotes.length ?? 0
+  if (hit) Object.assign(audit, hit.audit)
+  let cursor = 0
   const out = []
+  const emitQuote = (message, group) => {
+    quotes?.push(message)
+    out.push(markFolded(message, group))
+  }
   const pending = []
   const step = Math.max(1, chunk) * 4
   const flush = () => {
-    if (pending.length) out.push(markFolded(archiveSegment(pending, responsesInput, audit)))
+    if (!pending.length) return
+    if (hit) out.push(markFolded(hit.quotes[cursor++]))
+    else emitQuote(archiveSegment(pending, responsesInput, audit))
     pending.length = 0
   }
   let folded = 0
-  let marked = false
+  let marked = hit?.marked ?? false
 
   for (let i = 0; i < groups.length; i++) {
     const group = groups[i]
@@ -834,7 +975,7 @@ function foldExcessModelTurns(
       // Never put the two sides of a linked call into separately evictable blobs.
       if (pending.length + group.items.length > step) flush()
       for (const item of group.items) {
-        countFoldedItem(audit, item)
+        if (!hit) countFoldedItem(audit, item)
         pending.push(item)
         folded++
       }
@@ -855,17 +996,23 @@ function foldExcessModelTurns(
         out.push(item)
         continue
       }
+      if (hit && i < hit.count) {
+        // Reapply request-local eviction identity, including parallel calls.
+        out.push(markFolded(hit.quotes[cursor++], group))
+        folded++
+        continue
+      }
       countFoldedItem(audit, item)
       const converted = convertItemToUser(item, responsesInput, audit, standalone)
       if (converted && converted.parts.length) {
         const message = losslessMessage(converted, !marked)
         checkFoldedText(audit, item, message.content)
-        out.push(markFolded(message, group))
+        emitQuote(message, group)
         marked = true
       } else {
         // Nothing replayable: keep a minimal text trace rather than dropping it.
         audit.fallbackItems++
-        out.push(markFolded(archiveSegment([item], responsesInput, audit), group))
+        emitQuote(archiveSegment([item], responsesInput, audit), group)
       }
       folded++
     }
@@ -876,6 +1023,9 @@ function foldExcessModelTurns(
     body: folded ? { ...body, [field]: out } : body,
     folded,
     target,
+    protectedGroups,
+    cachedItems,
+    saveCache: save && (() => save(audit, marked)),
     preservedIndices,
     olderSummaries,
     audit: folded ? audit : undefined,
@@ -912,7 +1062,7 @@ function headerGetter(headers) {
   }
 }
 
-function readRequestKey(body, headers) {
+function requestKeys(body, headers) {
   const candidates = [body?.prompt_cache_key, body?.session_id, body?.conversation_id]
   const userId = body?.metadata?.user_id
   if (typeof userId === 'string') {
@@ -922,7 +1072,11 @@ function readRequestKey(body, headers) {
   const get = headerGetter(headers)
   for (const name of ['prompt_cache_key', 'session_id', 'x-session-id', 'session-id'])
     candidates.push(get(name))
-  return candidates.find(value => typeof value === 'string' && value.length > 0) || null
+  return candidates.map(value => (typeof value === 'string' && value.length > 0 ? value : null))
+}
+
+function readRequestKey(body, headers) {
+  return requestKeys(body, headers).find(Boolean) || null
 }
 
 function safeSessionKey(value) {
@@ -932,6 +1086,7 @@ function safeSessionKey(value) {
 module.exports = {
   MIN_NATIVE_TURNS,
   FOLD_STYLES,
+  foldOptions,
   convertItemToUser,
   foldExcessModelTurns,
   countModelTurns,
@@ -942,6 +1097,7 @@ module.exports = {
   encryptedReasoning,
   synthesizeSessionKey,
   readRequestKey,
+  requestKeys,
   safeSessionKey,
   sessionMapKey,
 }

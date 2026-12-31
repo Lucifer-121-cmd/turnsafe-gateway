@@ -3,32 +3,24 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
     <title>TurnSafe Gateway · Local dashboard</title>
-    <meta
-      name="description"
-      content="Manage local provider connections, routing profiles, keys and live requests."
-    />
+    <meta name="description" content="Manage local provider connections, routing profiles, keys and live requests." />
     <link rel="icon" href="/portal/mark.svg" type="image/svg+xml" />
     <link rel="preload" href="/portal/fonts/dm-sans.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="preload" href="/portal/fonts/newsreader.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/portal/fonts/geist-mono.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/portal/style.css" />
     <script type="module" src="/portal/app.js"></script>
   </head>
   <body>
     <a class="skip" href="#main">Skip to content</a>
     <section id="login" hidden>
-      <div class="login-panel">
-        <div class="login-art">
-          <div class="brand"><img src="/portal/mark.svg" alt="" />TurnSafe Gateway</div>
-          <img src="/portal/tower.svg" alt="" />
-        </div>
+      <div class="login-panel panel">
+        <div class="brand"><img src="/portal/mark.svg" alt="" />TurnSafe Gateway</div>
         <form id="unlock-form" class="stack">
-          <h1>Open your gateway</h1>
-          <p>
-            Run <code>npm run portal</code> in the gateway folder. Open the private link it prints, or paste
-            your portal key below.
-          </p>
-          <label>Portal key<input id="admin" required type="password" autocomplete="current-password" /></label>
+          <h1>Unlock your dashboard</h1>
+          <p>Run <code>npm run portal</code> in the gateway folder. Open the private link it prints or enter your portal key here.</p>
+          <label>Portal key<input id="admin" required type="password" autocomplete="current-password" placeholder="Enter your local portal key" /></label>
           <p role="alert" id="login-error" class="notice error" hidden></p>
           <button class="btn primary" type="submit">Unlock dashboard <i data-icon="arrow-right"></i></button>
         </form>
@@ -36,65 +28,55 @@
     </section>
     <div id="shell" hidden>
       <header class="mobile-top">
-        <button
-          class="icon-btn"
-          type="button"
-          aria-controls="side"
-          aria-expanded="false"
-          id="menu"
-          aria-label="Open menu"
-        >
+        <button class="icon-btn" type="button" aria-controls="side" aria-expanded="false" id="menu" aria-label="Open menu">
           <i data-icon="menu-2"></i>
         </button>
-        <span>TurnSafe Gateway</span
-        ><button class="icon-btn" data-do="add-provider" aria-label="Add provider">
-          <i data-icon="plus"></i>
-        </button>
+        <span class="brand"><img src="/portal/mark.svg" alt="" />TurnSafe Gateway</span>
+        <button class="icon-btn" data-do="add-provider" aria-label="Add provider"><i data-icon="plus"></i></button>
       </header>
       <div id="shade" hidden></div>
       <aside id="side">
         <div class="brand">
           <img src="/portal/mark.svg" alt="" />
-          <div>TurnSafe Gateway<small id="gateway-version">TurnSafe + RelayDesk</small></div>
+          <div>TurnSafe Gateway<small id="gateway-version">Local gateway</small></div>
           <button id="close-menu" class="icon-btn" aria-label="Close menu"><i data-icon="x"></i></button>
+          <button id="collapse" class="icon-btn" data-do="collapse" aria-label="Collapse sidebar" title="Toggle sidebar" aria-expanded="true" aria-controls="workspace"><i data-icon="panel-left"></i></button>
         </div>
-        <nav aria-label="Workspace">
-          <h2 class="eyebrow">Monitor</h2>
-          <a href="#overview"><i data-icon="chart-bar"></i>Overview</a>
-          <a href="#activity"><i data-icon="activity"></i>Activity<span id="inflight" hidden></span></a>
-          <a href="#sessions"><i data-icon="list-details"></i>Sessions</a>
-          <h2 class="eyebrow">Configure</h2>
-          <a href="#providers"><i data-icon="server"></i>Providers<span id="provider-count"></span></a>
-          <a href="#profiles"><i data-icon="settings-2"></i>Profiles</a>
-          <a href="#keys"><i data-icon="key"></i>API keys</a>
+        <nav id="workspace" aria-label="Workspace">
+          <h2 class="eyebrow">Console</h2>
+          <a href="#overview" title="Overview"><i data-icon="layout"></i><span>Overview</span></a>
+          <a href="#activity" title="Activity"><i data-icon="activity"></i><span>Activity</span><span id="inflight" hidden></span></a>
+          <a href="#analytics" title="Analytics"><i data-icon="chart-bar"></i><span>Analytics</span></a>
+          <a href="#sessions" title="Sessions"><i data-icon="list-details"></i><span>Sessions</span></a>
+          <a href="#recovery" title="Recovery &amp; logs"><i data-icon="lifeline"></i><span>Recovery &amp; logs</span></a>
+          <h2 class="eyebrow">Configuration</h2>
+          <a href="#providers" title="Providers &amp; routing"><i data-icon="branch"></i><span>Providers &amp; routing</span><span id="provider-count"></span></a>
+          <a href="#profiles" title="Profiles"><i data-icon="settings-2"></i><span>Profiles</span></a>
+          <a href="#limits" title="Request limits"><i data-icon="database"></i><span>Request limits</span></a>
+          <a href="#keys" title="API keys"><i data-icon="key"></i><span>API keys</span></a>
         </nav>
         <div class="side-foot">
-          <section class="gateway">
-            <div class="between"><strong>Gateway</strong><span id="state" class="light">Connecting</span></div>
-            <button type="button" data-do="copy-base" class="address" title="Copy API base URL">
-              <span id="endpoint"></span><i data-icon="copy"></i>
-            </button>
-            <button id="pause" data-do="pause" class="btn">Pause forwarding</button>
-          </section>
-          <div class="between">
-            <button data-do="guide"><i data-icon="plug-connected"></i>Client setup</button>
-            <button data-do="lock" title="Lock dashboard" aria-label="Lock dashboard">
-              <i data-icon="lock"></i>
-            </button>
-          </div>
+          <div class="status-line"><span id="live" class="light">Connecting</span><span id="uptime">Local instance</span></div>
+          <button class="btn" data-do="guide" title="Client setup"><i data-icon="plug-connected"></i><span>Client setup</span></button>
+          <button class="btn" data-do="lock" title="Lock dashboard" aria-label="Lock dashboard"><i data-icon="lock"></i><span>Lock dashboard</span></button>
         </div>
       </aside>
       <main id="main" tabindex="-1">
-        <div class="page-head between">
-          <div>
-            <div class="eyebrow">
-              <span id="live" class="light">Connecting</span><span class="dot">/</span
-              ><span id="uptime">Local instance</span>
-            </div>
-            <h1 id="page-title">Overview</h1>
+        <div class="page-head">
+          <h1 id="page-title">Overview</h1>
+          <div class="endpoint-box">
+            <span id="state" class="light">Connecting</span>
+            <button type="button" data-do="copy-base" class="address" aria-label="Copy API base URL" title="Copy API base URL">
+              <span id="endpoint"></span><i data-icon="copy"></i>
+            </button>
           </div>
-          <div class="buttons" id="page-actions"></div>
+          <div class="top-controls">
+            <label>Route<select id="header-routing"></select></label>
+            <label>Active<select id="header-active"></select></label>
+            <button id="pause" type="button" data-do="pause" class="btn">Pause</button>
+          </div>
         </div>
+        <div class="buttons" id="page-actions"></div>
         <p class="notice" role="status" id="warning" hidden></p>
         <div id="content"></div>
       </main>

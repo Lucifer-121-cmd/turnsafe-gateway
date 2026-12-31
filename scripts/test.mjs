@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 const dir = fileURLToPath(new URL('../test/', import.meta.url))
 // A user's production input limit must not change the synthetic fixtures.
 delete process.env.TURNSAFE_MAX_INPUT_TOKENS
+delete process.env.TURNSAFE_MAX_BODY_BYTES
 const files = readdirSync(dir)
   .filter(name => /\.test\.[cm]js$/.test(name))
   .sort()

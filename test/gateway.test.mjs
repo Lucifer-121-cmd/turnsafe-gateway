@@ -15,7 +15,7 @@ import { main } from '../src/cli.mjs'
 import { Readable, Writable } from 'node:stream'
 import { foldExcessModelTurns } from '../src/session-adapter.cjs'
 import { estimateInputTokens } from '../src/input-budget.cjs'
-import { trace } from '../web/ui.js'
+import { activityRows, trace } from '../web/ui.js'
 import { activityReport } from '../web/activity-log.js'
 
 installMemoryTransport()
@@ -89,9 +89,11 @@ async function fixture(t, handler, options = {}) {
     assert.equal(r.status, status, op + ' ' + (result.error?.message || ''))
     return result
   }
-  const draft = { name: 'North', baseUrl: upstream + '/v1', apiKey: 'private-fixture' }
+  const draft = { name: 'North', model: 'fixture', baseUrl: upstream + '/v1', apiKey: 'private-fixture' }
   const add = async (mode = 'relaydesk', extra = {}) => {
-    const saved = await portal('provider', { ...draft, mode, ...extra })
+    // These V1 regression cases exercise Auto and an enabled budget. The V2
+    // onboarding defaults are covered separately by v2-windowed-gateway.
+    const saved = await portal('provider', { ...draft, mode, reasoningPolicy: 'auto', inputLimitEnabled: true, ...extra })
     const { token } = await portal('reveal', { id: saved.keyId })
     return { ...saved, token }
   }
@@ -456,6 +458,133 @@ test('input budget stays independent on three routes, including folded calls and
   assert.equal((await send(a.token, raw)).status, 413)
   assert.equal(hits.length, 7)
   assert.equal(fs.existsSync(join(dir, 'fold-archive')), false)
+})
+
+test('request size warning starts at 85% even with token limiting off and accepts the exact byte ceiling', async t => {
+  const { add, send, portal, hits } = await fixture(t, null, { retry: { maxBodyBytes: 100 } })
+  const { token } = await add('turnsafe', { inputLimitEnabled: false })
+  for (const length of [84, 85, 100, 101]) {
+    const raw = JSON.stringify({ input: 'a'.repeat(length - 12) })
+    assert.equal(raw.length, length)
+    const result = await send(token, raw)
+    assert.equal(result.status, length > 100 ? 413 : 200)
+    const [row] = (await portal('metrics')).activity
+    const [report] = activityReport([row], { snapshotAt: 1, exportedAt: 1 }).requests
+    const warn = length >= 85 && length <= 100
+    assert.equal(Boolean(report.nearBodyLimit), warn)
+    assert.equal(report.timeline.filter(note => note.event.includes('85% of request size')).length, Number(warn))
+    assert.equal(activityRows([row]).includes('Near size limit'), warn)
+    assert.equal(trace(row).includes('Near the local request size limit'), warn)
+    if (length > 100) assert.match(activityRows([row]), /413 · Upload size/)
+    else assert.equal(hits.at(-1).body.toString(), raw)
+  }
+  assert.equal(hits.length, 3)
+})
+
+test('413 diagnostics distinguish upload, prepared size, token budget and provider refusal', async t => {
+  const { add, send, hits, portal, gateway, dir } = await fixture(t, (_, res) => {
+    res.writeHead(413, json).end(' {"error":{"message":"PRIVATE-REASON"}} ')
+  }, { retry: { maxBodyBytes: 100 }, logActivity: true })
+  const a = await add('combined', { inputLimitEnabled: false, maxInputTokens: 1, modelMap: { short: 'm'.repeat(110) } })
+  const b = await add('turnsafe', { name: 'Capped', inputLimitEnabled: true, maxInputTokens: 1 })
+  const stats = JSON.parse((await send(a.token, undefined, '/stats')).text)
+  assert.equal(stats.config.maxBodyBytes, 100)
+  assert.equal(stats.config.maxInputTokens, null)
+  const cases = [
+    [a.token, { input: 'ü'.repeat(50) }, 'upload', 'gateway_upload_too_large', /upload before folding/],
+    [a.token, { model: 'short', input: 'hi' }, 'prepared', 'gateway_prepared_too_large', /prepared request was/],
+    [b.token, { input: 'hi' }, 'tokens', 'input_token_limit_exceeded', /local limit of 1/],
+    [a.token, { input: 'hi' }, 'provider', undefined, /provider rejected the request as too large/],
+  ]
+  for (const [token, data, source, code, message] of cases) {
+    const result = await send(token, data)
+    assert.equal(result.status, 413)
+    assert.equal(JSON.parse(result.text).error.code, code)
+    if (source === 'provider') assert.equal(result.text, ' {"error":{"message":"PRIVATE-REASON"}} ')
+    const [row] = (await portal('metrics')).activity
+    const [safe] = activityReport([row], { snapshotAt: 1, exportedAt: 1 }).requests
+    for (const request of [row, safe]) {
+      assert.equal(request.limitSource, source)
+      assert.equal(request.requestBytes, Buffer.byteLength(JSON.stringify(data)))
+      assert.equal(request.maxBodyBytes, 100)
+      assert.equal(request.tries, source === 'provider' ? 1 : 0)
+      if (source === 'prepared') assert.ok(request.preparedBytes > 100)
+      if (source === 'upload') assert.equal(request.history, undefined)
+      if (source === 'provider') assert.equal(request.providerStatus, 413)
+    }
+    assert.match(trace(row), message)
+    assert.doesNotMatch(JSON.stringify([row, safe]), /PRIVATE-REASON/)
+    assert.equal(gateway.snapshot().capacity.buffered, 0)
+  }
+  assert.equal(hits.length, 1)
+  await gateway.close()
+  const logs = fs.readFileSync(join(dir, 'activity.jsonl'), 'utf8')
+  assert.doesNotMatch(logs, /PRIVATE-REASON/)
+  assert.deepEqual(logs.trim().split('\n').map(line => JSON.parse(line).limitSource), cases.map(c => c[2]))
+})
+
+test('chunked uploads reserve actual bytes on manual and pooled routes, then release on success and 413', async t => {
+  const { root, add, portal, gateway, hits } = await fixture(t, null, { retry: { maxBodyBytes: 256 }, maxBuffered: 128 })
+  const a = await add('turnsafe', { inputLimitEnabled: false })
+  const b = await add('combined', { name: 'Also uncapped', inputLimitEnabled: false })
+  async function chunked(n) {
+    const request = http.request(root + '/v1/responses', {
+      method: 'POST', headers: { ...json, authorization: 'Bearer ' + a.token },
+    })
+    request.write('{"input":"')
+    request.end('x'.repeat(n) + '"}')
+    const [response] = await once(request, 'response')
+    const chunks = []
+    for await (const chunk of response) chunks.push(chunk)
+    await wait(1)
+    assert.equal(gateway.snapshot().capacity.buffered, 0)
+    return [response.statusCode, JSON.parse(Buffer.concat(chunks)).error?.code]
+  }
+  for (const pooled of [false, true]) {
+    if (pooled) await portal('routing', { mode: 'round-robin', members: [a, b].map(({ profileId }) => ({ profileId, weight: 1 })) })
+    assert.deepEqual(await chunked(264), [413, 'gateway_upload_too_large'])
+    const [row] = (await portal('metrics')).activity
+    assert.equal(row.tries, 0)
+    assert.equal(row.partialUpload, true)
+    assert.equal(row.limitSource, 'upload')
+    assert.ok(row.requestBytes > 256)
+    assert.equal((await chunked(130))[0], 503)
+    assert.equal((await chunked(40))[0], 200)
+  }
+  assert.equal(hits.length, 2)
+})
+
+test('large resumed history crosses 32 MiB before folding with the input budget off', async t => {
+  const { add, send, portal, dir, hits, gateway } = await fixture(t, null, { maxInputTokens: 1 })
+  const route = await add('combined', { inputLimitEnabled: false, reasoningPolicy: 'stable' })
+  const opaque = 'Q'.repeat(285000)
+  const input = exchanges(148).flatMap((item, i) => item.role === 'user' ? [item] : [
+    { type: 'reasoning', encrypted_content: opaque + i, summary: [] }, item,
+  ])
+  input.push({ role: 'user', content: 'continue' })
+  const raw = JSON.stringify({ model: 'fixture', input, tools: [], store: false })
+  assert.ok(raw.length > 40 * 1024 * 1024)
+  const result = await send(route.token, raw)
+  assert.equal(result.status, 200, result.text.slice(0, 200))
+  assert.equal(hits.length, 1)
+  const sent = JSON.parse(hits[0].body)
+  assert.equal(sent.input.at(-1).content, 'continue')
+  assert.ok(sent.input.some(item => Array.isArray(item.content) && item.content.some(part => part.text?.endsWith('answer 0'))))
+  const retained = sent.input.filter(item => item.type === 'reasoning')
+  assert.equal(retained.length, 148)
+  assert.ok(retained.every((item, i) => item.encrypted_content === opaque + (2 * i + 1)))
+  const metrics = await portal('metrics')
+  const row = metrics.activity[0]
+  assert.equal(row.history.reasoning.kept, 148)
+  assert.deepEqual([row.history.original, row.history.forwarded], [148, 76])
+  assert.ok(row.history.budget.estimatedInputTokens > 230000)
+  assert.equal(row.history.budget.maxInputTokens, null)
+  assert.equal(row.history.budget.evictedItems, 0)
+  assert.equal(row.requestBytes, raw.length)
+  assert.equal(row.preparedBytes, hits[0].body.length)
+  assert.equal(gateway.snapshot().capacity.buffered, 0)
+  assert.equal(fs.existsSync(join(dir, 'fold-archive')), false)
+  t.diagnostic('Accepted ' + row.requestBytes + ' bytes, prepared ' + row.preparedBytes + ' bytes.')
 })
 
 test('input budget folds the oldest pair early in either API, with one archive and exact retry bytes', async t => {
@@ -934,6 +1063,40 @@ test('launch flow persists only successful alternate ports and unlocks the corre
   assert.equal(openRegistry(dir).port, chosen)
 })
 
+test('model discovery needs no selection, filters unusable IDs and can reuse only a matching saved key', async t => {
+  let response
+  const { portal, draft, hits, upstream } = await fixture(t, (_, res) => {
+    res.writeHead(200, json).end(JSON.stringify(response))
+  })
+  const input = { ...draft, model: '' }
+  await portal('provider', input, 400)
+  await portal('provider', { ...input, model: 'alias-' + draft.apiKey }, 400)
+  assert.equal((await portal('config')).providers.length, 0)
+  response = { data: [null, { id: 1 }, { id: '   ' }, { id: 'bad\nvalue' }, { id: 's'.repeat(161) },
+    { id: 'secret-' + draft.apiKey }, { id: ' first ' }, { id: 'second' }, { id: 'first' }] }
+  const catalog = await portal('test', input)
+  assert.equal(catalog.kind, 'catalog')
+  assert.deepEqual(catalog.models, ['first', 'second'])
+  assert.ok(!JSON.stringify(catalog).includes(draft.apiKey))
+  const { providerId: id } = await portal('provider', { ...input, model: 'second' })
+  const saved = { ...input, id, apiKey: '' }
+  assert.deepEqual((await portal('test', saved)).models, ['first', 'second'])
+  assert.equal(hits.at(-1).headers.authorization, 'Bearer ' + draft.apiKey)
+  await portal('test', { ...saved, baseUrl: upstream + '/other' }, 400)
+  assert.equal(hits.length, 2)
+  response = { models: [null, { name: 'models/gem' }, { name: 'gem' }, { name: 'models/other' }] }
+  assert.deepEqual((await portal('test', { ...saved, protocol: 'google' })).models, ['gem', 'other'])
+  assert.equal(hits.at(-1).headers['x-goog-api-key'], draft.apiKey)
+  response = { data: [] }
+  assert.equal((await portal('test', saved)).kind, 'unsupported')
+  response = { data: [{ id: 4 }] }
+  assert.equal((await portal('test', saved)).kind, 'unexpected')
+  response = { data: [{ id: 'a'.repeat(1048576) }] }
+  assert.equal((await portal('test', saved)).kind, 'large')
+  assert.equal((await portal('config')).providers[0].model, 'second')
+  assert.ok(hits.every(hit => hit.method === 'GET' && hit.path === '/v1/models'))
+})
+
 test('portal tests drafts, detects unexpected responses and lets the user edit all three provider fields', async t => {
   const { portal, add, draft, root, send, hits, headers, upstream } = await fixture(t, (row, res) => {
     if (row.path.includes('login'))
@@ -1200,6 +1363,40 @@ test('health opens after provider failures, rejects locally while open and recov
   assert.equal((await portal('metrics')).providerHealth[0].state, 'closed')
 })
 
+test('provider FIFO honors upstream Retry-After before admitting new work', async t => {
+  const firstLimited = Promise.withResolvers()
+  const { add, send, portal, hits } = await fixture(
+    t,
+    (_row, res, count) => {
+      if (count === 1) {
+        firstLimited.resolve()
+        return res.writeHead(429, { ...json, 'retry-after': '0.08' })
+          .end('{"error":{"code":"rate_limit_exceeded"}}')
+      }
+      res.writeHead(200, json).end('{}')
+    },
+    { perProvider: 2, retry: { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 2, heartbeatMs: 0 } }
+  )
+  const { token } = await add('relaydesk', { maxAttempts: 2 })
+  const first = send(token, { model: 'mock', input: 'first' })
+  await firstLimited.promise
+  for (let i = 0; i < 50; i++) {
+    const metrics = await portal('metrics')
+    if (metrics.capacity.queue.providers.some(row => row.pausedUntil)) break
+    await wait(1)
+  }
+  const second = send(token, { model: 'mock', input: 'second' })
+  await wait(20)
+  assert.equal(hits.length, 1)
+  assert.equal((await portal('metrics')).capacity.queue.queued, 1)
+  assert.equal((await first).status, 200)
+  assert.equal((await second).status, 200)
+  assert.equal(hits.length, 3)
+  const metrics = await portal('metrics')
+  assert.equal(metrics.totals.retries, 1)
+  assert.ok(metrics.activity.some(row => row.queueWaitMs > 0))
+})
+
 test('no passive health or model-discovery traffic is generated for an idle provider', async t => {
   const { add, hits, portal } = await fixture(t)
   await add()
@@ -1237,15 +1434,24 @@ test('profile concurrency is enforced independently of provider and global limit
   })
   const pending = send(added.token, { model: 'mock', input: 'one' })
   await ready.promise
+  const queued = send(added.token, { model: 'mock', input: 'two' })
   try {
-    assert.equal((await send(added.token, { model: 'mock', input: 'two' })).status, 503)
-    assert.equal((await portal('metrics')).inflight, 1)
+    for (let i = 0; i < 50; i++) {
+      if ((await portal('metrics')).capacity.queue.queued >= 1) break
+      await wait(1)
+    }
+    const metrics = await portal('metrics')
+    assert.equal(metrics.inflight, 2)
+    assert.equal(metrics.capacity.queue.queued, 1)
   } finally {
     hold.resolve()
   }
   assert.equal((await pending).status, 200)
-  assert.equal(hits.length, 1)
-  assert.equal((await portal('metrics')).totals.rejected, 1)
+  assert.equal((await queued).status, 200)
+  assert.equal(hits.length, 2)
+  const metrics = await portal('metrics')
+  assert.equal(metrics.totals.rejected, 0)
+  assert.ok(metrics.activity.some(row => row.queueWaitMs >= 0))
 })
 
 test('spending reservations use explicit prices, provider usage reconciles, and unpriced caps fail closed', async t => {
@@ -1494,18 +1700,25 @@ test('per-provider admission control and bounded live updates', async t => {
   assert.match(new TextDecoder().decode(initial.value), /"inflight":0/)
   const pending = send(a.token, {})
   await ready.promise
+  const queued = send(a.token, {})
   try {
-    assert.equal((await send(a.token, {})).status, 503)
-    assert.equal((await portal('metrics')).inflight, 1)
+    for (let i = 0; i < 50; i++) {
+      if ((await portal('metrics')).capacity.queue.queued >= 1) break
+      await wait(1)
+    }
+    const metrics = await portal('metrics')
+    assert.equal(metrics.inflight, 2)
+    assert.equal(metrics.capacity.queue.queued, 1)
   } finally {
     hold.resolve()
   }
   assert.equal((await pending).status, 200)
+  assert.equal((await queued).status, 200)
   const update = await reader.read()
-  assert.match(new TextDecoder().decode(update.value), /"delivered":1/)
+  assert.match(new TextDecoder().decode(update.value), /"delivered":2/)
   await reader.cancel()
   const snapshot = await portal('metrics')
-  assert.equal(snapshot.totals.rejected, 1)
+  assert.equal(snapshot.totals.rejected, 0)
   assert.equal(snapshot.inflight, 0)
 })
 test('CLI import preview is read only and explicitly applied import preserves existing local keys', async t => {
@@ -1545,6 +1758,9 @@ test('the private portal serves the complete offline UI and logout ends the even
     '/app.js',
     '/ui.js',
     '/views.js',
+    '/overview.js',
+    '/activity-log.js',
+    '/breakdown.js',
     '/icons.svg',
     '/mark.svg',
     '/tower.svg',

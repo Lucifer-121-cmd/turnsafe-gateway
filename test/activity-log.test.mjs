@@ -4,6 +4,15 @@ import { activityReport } from '../web/activity-log.js'
 import { filters, pageActions } from '../web/views.js'
 
 const meta = { gatewayVersion: '1.3.1-rc.4', snapshotAt: 1234, exportedAt: 5678, frozen: true }
+test('provider diagnostic labels survive export without unrecognized strings or raw messages', () => {
+  for (const code of ['permission_error', 'authentication_error', 'overloaded_error', 'rate_limit_error', 'unknown-private']) {
+    const row = { providerCode: code, timeline: [{ event: 'Attempt 1', providerCode: code, message: 'private' }] }
+    const [exported] = activityReport([row], meta).requests
+    assert.equal(exported.providerCode, code === 'unknown-private' ? undefined : code)
+    assert.equal(exported.timeline[0].providerCode, exported.providerCode)
+    assert.doesNotMatch(JSON.stringify(exported), /private/)
+  }
+})
 const sample = {
   id: 'private-request',
   keyId: 'private-key',
@@ -134,6 +143,10 @@ test('the downloadable file excludes free text, identifiers, stored data and fut
     providerCode: secret,
     terminalEvent: secret,
     lastFailureCause: secret,
+    limitSource: secret,
+    requestBytes: secret,
+    preparedBytes: secret,
+    maxBodyBytes: secret,
     mode: secret,
     outcome: secret,
     path: '/v1/responses?' + secret,

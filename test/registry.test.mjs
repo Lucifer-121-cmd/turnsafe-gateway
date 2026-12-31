@@ -230,7 +230,7 @@ test('invalid input token limits cannot replace a saved limit on edit or restore
 
 test('input budget switch persists independently from the amount and from other profiles', t => {
   const { dir, add, get, registry, edit } = setup(t)
-  const a = add('Capped', { mode: 'combined' })
+  const a = add('Capped', { mode: 'combined', inputLimitEnabled: true })
   const b = add('Other', { mode: 'turnsafe', inputLimitEnabled: false })
   const other = get(b.keyId)
   const profile = b.config.profiles[1]

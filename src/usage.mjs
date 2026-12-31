@@ -6,19 +6,31 @@ import { atomicWrite, privateRead } from './storage.mjs'
 const version = 1
 const dayKey = () => new Date().toISOString().slice(0, 10)
 const validCount = value => Number.isSafeInteger(value) && value >= 0 && value <= 1000000000
-export const tokenEstimate = value => Math.ceil(Buffer.byteLength(String(value ?? ''), 'utf8') / 4)
+// Count the existing wire buffer directly. Large histories need no extra
+// decoded copy just to estimate the cost of the next attempt.
+export const tokenEstimate = value => Math.ceil((Buffer.isBuffer(value) ? value.length : Buffer.byteLength(String(value ?? ''), 'utf8')) / 4)
 // Some providers report only the prompt count. Keep it for comparison
 // without turning partial usage into an authoritative billing record.
+function normalizedUsage(data) {
+  if (!data?.usageMetadata) return data?.response?.usage ?? data?.usage ?? data?.completion?.usage
+  const g = data.usageMetadata
+  const thoughts = g.thoughtsTokenCount ?? 0
+  return {
+    input_tokens: g.promptTokenCount,
+    output_tokens: validCount(g.candidatesTokenCount) && validCount(thoughts)
+      ? g.candidatesTokenCount + thoughts : undefined,
+  }
+}
 export function extractInputTokens(data) {
-  const usage = data?.response?.usage ?? data?.usage ?? data?.completion?.usage
+  const usage = normalizedUsage(data)
   const input = usage?.input_tokens ?? usage?.prompt_tokens ?? usage?.inputTokens
   return validCount(input) ? input : undefined
 }
 export function extractUsage(data) {
-  const usage = data?.response?.usage ?? data?.usage ?? data?.completion?.usage
+  const usage = normalizedUsage(data)
   if (!usage) return null
-  const input = Number(usage.input_tokens ?? usage.prompt_tokens ?? usage.inputTokens)
-  const output = Number(usage.output_tokens ?? usage.completion_tokens ?? usage.outputTokens)
+  const input = usage.input_tokens ?? usage.prompt_tokens ?? usage.inputTokens
+  const output = usage.output_tokens ?? usage.completion_tokens ?? usage.outputTokens
   if (!validCount(input) || !validCount(output)) return null
   return { source: 'provider', input, output }
 }

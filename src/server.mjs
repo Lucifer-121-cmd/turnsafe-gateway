@@ -3,7 +3,11 @@ import fs from 'node:fs'
 import { join, extname } from 'node:path'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { validModel } from '../web/codex-model.js'
+import { MiB, defaultLimits } from '../web/gateway-settings.js'
 import pkg from '../package.json' with { type: 'json' }
+import { codexIntegration } from './codex-integration.mjs'
+import { harnessIntegration } from './harness-integration.mjs'
 import { activity, feed, activityLog } from './activity.mjs'
 import { historyStore } from './history.mjs'
 import { inputTokenLimit } from './input-budget.cjs'
@@ -11,15 +15,24 @@ import { providerHealth } from './health.mjs'
 import { usageStore } from './usage.mjs'
 import { isLocal } from './registry.mjs'
 import { same, check, InputError, newToken } from './storage.mjs'
-import { relay, DEFAULT_RETRY } from './relay.mjs'
+import { relay, readBody, bodyLimitError, DEFAULT_RETRY } from './relay.mjs'
+import { createRouter, supportsPath } from './routing.mjs'
+import { createRecoveryCache } from './recovery.mjs'
+import { protocolHeaders, detectProtocol, protocolErrorBody } from './protocol.mjs'
+import { createProviderQueue, ProviderQueueClosed } from './provider-queue.mjs'
 
 const web = fileURLToPath(new URL('../web/', import.meta.url))
 const assets = new Set([
   'index.html',
   'app.js',
+  'codex-model.js',
+  'gateway-settings.js',
+  'endpoint-routing.js',
   'activity-log.js',
   'ui.js',
   'views.js',
+  'overview.js',
+  'breakdown.js',
   'style.css',
   'icons.svg',
   'mark.svg',
@@ -38,11 +51,11 @@ const mime = {
 const send = (res, data, status = 200) =>
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(data))
 const requestToken = h =>
-  h['x-turnsafe-key'] || /^Bearer\s+(\S+)$/i.exec(h.authorization || '')?.[1] || h['x-api-key']
+  h['x-turnsafe-key'] || /^Bearer\s+(\S+)$/i.exec(h.authorization || '')?.[1] || h['x-api-key'] || h['x-goog-api-key']
 const pathOf = req => req.url.split('?')[0]
 const draftFingerprint = provider =>
   createHash('sha256')
-    .update(provider.baseUrl + '\0' + provider.apiKey)
+    .update(provider.protocol + '\0' + provider.baseUrl + '\0' + provider.apiKey)
     .digest('hex')
 const local = req => {
   const { host, origin } = req.headers
@@ -63,7 +76,7 @@ async function body(req) {
   let size = 0
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length
-    check(size <= 32768, 'Settings request is too large.', 413)
+    check(size <= 131072, 'Settings request is too large.', 413)
     parts.push(chunk)
   }
   let data
@@ -77,7 +90,7 @@ export async function testProvider(provider, signal) {
   const timeout = AbortSignal.timeout(10000)
   try {
     const response = await fetch(provider.baseUrl + '/models', {
-      headers: { authorization: 'Bearer ' + provider.apiKey, accept: 'application/json' },
+      headers: { ...protocolHeaders(provider.protocol, provider.apiKey), accept: 'application/json' },
       redirect: 'manual',
       signal: AbortSignal.any([signal, timeout]),
     })
@@ -118,22 +131,26 @@ export async function testProvider(provider, signal) {
     try {
       catalog = JSON.parse(Buffer.concat(parts))
     } catch {}
-    if (!Array.isArray(catalog?.data) || !catalog.data.every(m => typeof m?.id === 'string' && m.id.trim())) {
+    if (provider.protocol === 'google' && Array.isArray(catalog?.models)) {
+      catalog = { data: catalog.models.map(m => ({ id: typeof m?.name === 'string' ? m.name.replace(/^models\//, '') : null })) }
+    }
+    if (!Array.isArray(catalog?.data) || (catalog.data.length && !catalog.data.some(m => typeof m?.id === 'string'))) {
       return {
         kind: 'unexpected',
         status,
         message: 'Expected a JSON model list. Check the URL for a login page or other response.',
       }
     }
-    const models = catalog.data
-      .map(m => m.id)
-      .filter(v => v.length <= 160 && !v.includes(provider.apiKey) && !/[\x00-\x1f]/.test(v))
-      .slice(0, 200)
+    const models = [...new Set(catalog.data
+      .map(m => typeof m?.id === 'string' ? m.id.trim() : '')
+      .filter(id => validModel(id) && !id.includes(provider.apiKey)))]
+    if (!models.length)
+      return { kind: 'unsupported', status, message: 'No usable models were listed. Enter the exact model ID.' }
     return {
       kind: 'catalog',
       status,
       models,
-      message: `Catalog verified · ${catalog.data.length} models. Inference has not been tested.`,
+      message: `Catalog verified · ${models.length} model${models.length === 1 ? '' : 's'}. Inference has not been tested.`,
     }
   } catch {
     return timeout.aborted
@@ -148,10 +165,12 @@ export function createGateway({
   admin,
   listener,
   logActivity = false,
+  codexHome,
+  harnessHome,
   retry = {},
   maxInflight = 32,
   perProvider = 12,
-  maxBuffered = 256 * 1024 * 1024,
+  maxBuffered: bufferOverride,
   maxInputTokens = process.env.TURNSAFE_MAX_INPUT_TOKENS,
   healthOptions = {},
   graceMs = 10000,
@@ -159,16 +178,21 @@ export function createGateway({
   check(admin && admin.length >= 24, 'A separate management secret is required.')
   const shutdown = new AbortController()
   const defaultMaxInputTokens = inputTokenLimit(maxInputTokens)
+  const activeLimits = () => {
+    const saved = registry.requestLimits ?? defaultLimits
+    return { maxBodyBytes: retry.maxBodyBytes ?? saved.maxBodyMiB * MiB, maxBuffered: bufferOverride ?? saved.maxBufferMiB * MiB }
+  }
   const history = historyStore(dir, { maxInputTokens: defaultMaxInputTokens })
+  const router = createRouter()
+  const recoveryCache = createRecoveryCache()
   const usage = usageStore(dir)
   const health = providerHealth(healthOptions)
   const logger = logActivity ? activityLog(dir) : null
   const events = feed(snapshot)
   const meter = activity(events.changed, logger, { usage, health })
+  const providerQueue = createProviderQueue({ perProvider, onChange: () => events.changed() })
   const sessions = new Map()
   const cookieName = 'ug_' + newToken().slice(0, 12)
-  const counts = new Map()
-  const profileCounts = new Map()
   const pending = new Set()
   let calls = 0,
     buffered = 0,
@@ -177,10 +201,15 @@ export function createGateway({
   const snapshots = new Map()
   const draftChecks = new Map()
   const endpoint = () => 'http://127.0.0.1:' + server.address().port + '/v1'
+  const codex = codexHome && codexIntegration(codexHome, registry, endpoint)
+  const harness = harnessHome ? harnessIntegration(harnessHome, registry, endpoint) : null
   function snapshot() {
     const routes = registry.routes()
     return {
       ...meter.snapshot(),
+      routingStats: { ...router.snapshot(routes), ...meter.routingStats() },
+      capacity: { inflight: calls, maxInflight, buffered, ...activeLimits(), perProvider, queue: providerQueue.snapshot() },
+      foldCacheStats: history.foldCacheStats(),
       running: registry.running,
       revision: registry.revision,
       endpoint: endpoint(),
@@ -193,16 +222,32 @@ export function createGateway({
   }
   function settings() {
     const cfg = registry.view()
+    const harnessApps = [
+      ...(codex ? [{ id: 'codex', name: 'Codex', protocol: 'responses' }] : []),
+      ...(harness?.apps ?? []),
+    ]
     return {
       ...cfg,
       gatewayVersion: pkg.version,
+      codexIntegration: !!codex,
+      harnessIntegrationSupported: harnessApps.length > 0,
+      harnessApps,
+      codexModelSettings: true,
+      foldCacheStats: history.foldCacheStats(),
       standaloneFoldingSupported: true,
       tokenBudgetSupported: true,
       inputLimitToggleSupported: true,
       defaultMaxInputTokens,
       reasoningControls: true,
       endpoint: endpoint(),
-      limits: { maxInflight, perProvider, maxBuffered },
+      limits: {
+        maxInflight,
+        perProvider,
+        ...activeLimits(),
+        bodyOverride: retry.maxBodyBytes != null,
+        bufferOverride: bufferOverride != null,
+        queue: providerQueue.snapshot(),
+      },
       checks: Object.fromEntries(snapshots),
       lastDeliveries: meter.lastDeliveries(registry.routes()),
       usage: usage.today(registry.routes()),
@@ -211,8 +256,11 @@ export function createGateway({
     }
   }
   async function forward(req, res) {
+    const acceptedAt = Date.now()
     const token = requestToken(req.headers)
     const route = registry.authenticate(token)
+    const { maxBodyBytes, maxBuffered } = activeLimits()
+    const routeRevision = registry.routeRevision
     if (req.headers['x-gateway-revision'] !== undefined) {
       check(
         String(route.revision) === req.headers['x-gateway-revision'],
@@ -235,7 +283,14 @@ export function createGateway({
           provider: provider.name,
           profile: profile.name,
           keepTurns: profile.keepTurns,
+          retainTurns: profile.retainTurns,
+          foldStrategy: profile.foldStrategy,
+          foldCache: profile.foldCache,
+          autoCompact: profile.autoCompact,
+          protocol: provider.protocol,
+          translateAll: provider.translateAll,
           inputLimitEnabled,
+          maxBodyBytes,
           maxInputTokens: inputLimitEnabled ? (profile.maxInputTokens ?? defaultMaxInputTokens) : null,
           foldStyle: folding ? style : 'unchanged',
           reasoningPolicy: !folding
@@ -250,85 +305,167 @@ export function createGateway({
       })
     }
     check(!closing && registry.running, 'Gateway forwarding is paused.', 503)
+    const inference = detectProtocol(req.url)
+    const compact = path === '/v1/responses/compact'
+    const routing = registry.routing
+    const pooled = !route.pinned && routing.mode !== 'manual'
     if (path === '/v1/models') check(req.method === 'GET', 'Use GET for models.', 405)
-    else if (path === '/v1/responses/compact') {
-      check(req.method === 'POST', 'Use POST for compaction.', 405)
-      check(
-        provider.nativeCompact && provider.endpoints.includes('responses'),
-        'Standalone compaction is disabled for this provider.',
-        404
-      )
-    } else if (['/v1/responses', '/v1/chat/completions'].includes(path)) {
-      check(req.method === 'POST', 'Use POST for inference.', 405)
-      check(provider.endpoints.includes(path.slice(4)), 'This endpoint is disabled for this provider.', 404)
+    else if (compact || inference) {
+      check(req.method === 'POST', compact ? 'Use POST for compaction.' : 'Use POST for inference.', 405)
+      if (!pooled) check(supportsPath(provider, req.url), compact
+        ? 'Standalone compaction is disabled for this provider.' : 'This endpoint is disabled for this provider.', 404)
     } else {
-      check(provider.extraRoutes, 'This route is disabled for this provider.', 404)
-      check(
-        ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method),
-        'Unsupported method.',
-        405
-      )
+      check(supportsPath(provider, req.url), 'This route is disabled for this provider.', 404)
+      check(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method), 'Unsupported method.', 405)
     }
-    const call = meter.begin(req, route, token)
-    let lease
-    try {
-      lease = health.admit(provider)
-      call.healthLease(lease)
-    } catch (error) {
-      call.finish('503 CIRCUIT OPEN')
-      throw error
-    }
-    const size = retry.maxBodyBytes || DEFAULT_RETRY.maxBodyBytes
-    let reserved =
-      req.headers['content-length'] !== undefined
-        ? Number(req.headers['content-length'])
-        : req.headers['transfer-encoding']
-          ? size
-          : 0
-    if (reserved > size) {
+    let initial = Number(req.headers['content-length'] ?? 0)
+    const rejectBody = error => {
+      const call = meter.begin(req, route, token)
+      call.bodyLimit(error.bodyLimit)
       call.finish('413 Content Too Large')
-      throw new InputError('Request body too large.', 413)
+      throw Object.assign(new InputError(error.message, 413), { code: error.code })
     }
-    const n = counts.get(provider.id) || 0
-    const profileBusy = (profileCounts.get(profile.id) ?? 0) >= (profile.concurrency || perProvider)
-    if (calls >= maxInflight || n >= perProvider || profileBusy || buffered + reserved > maxBuffered) {
-      call.finish('503 BUSY')
-      res.setHeader('retry-after', '1')
-      throw new InputError('Gateway is at capacity.', 503)
+    const reject = (candidate, status, message, label) => {
+      meter.begin(req, candidate, token).finish(label)
+      if (status === 503) res.setHeader('retry-after', '1')
+      throw new InputError(message, status)
     }
+    if (initial > maxBodyBytes) rejectBody(bodyLimitError(initial, maxBodyBytes))
+    if (calls >= maxInflight || buffered + initial > maxBuffered)
+      reject(route, 503, 'Gateway is at capacity.', '503 BUSY')
+    const available = p => health.available(p)
     calls++
-    counts.set(provider.id, n + 1)
-    profileCounts.set(profile.id, (profileCounts.get(profile.id) ?? 0) + 1)
-    buffered += reserved
+    buffered += initial
+    const clientAbort = new AbortController()
+    const abortClient = () => {
+      if (!res.writableFinished) clientAbort.abort()
+    }
+    req.on('aborted', abortClient)
+    req.on('error', abortClient)
+    res.on('error', abortClient)
+    res.on('close', abortClient)
+    const requestSignal = AbortSignal.any([shutdown.signal, clientAbort.signal])
+    // Count chunked uploads as they arrive. Reserving the entire per-body
+    // ceiling for every small stream would needlessly block parallel clients.
+    // The upload stays reserved across all candidates, unlike prepared bytes.
+    const reserveChunk = req.headers['content-length'] === undefined ? bytes => {
+      if (buffered + bytes > maxBuffered) return false
+      buffered += bytes
+      initial += bytes
+      return true
+    } : undefined
+    let extra = 0
     const reserve = bytes => {
       if (buffered + bytes > maxBuffered) return false
       buffered += bytes
-      reserved += bytes
+      extra += bytes
       return true
     }
     try {
-      await relay(req, res, {
-        provider,
-        profile,
-        keyId: route.keyId,
-        history,
-        call,
-        retry,
-        reserve,
-        signal: shutdown.signal,
-      })
-    } catch (error) {
-      call.finish('RELAY ERR')
-      throw error
+      // Snapshot the approved pool before reading the body. A settings edit
+      // must never change the destinations of a request already in progress.
+      const routes = pooled ? registry.routes() : []
+      let wire, parsed
+      if (pooled && (inference || compact)) {
+        check(!req.headers['content-encoding'] || req.headers['content-encoding'] === 'identity',
+          'Automatic routing requires uncompressed JSON.', 415)
+        const deadline = AbortSignal.timeout(retry.uploadMs ?? DEFAULT_RETRY.uploadMs)
+        try {
+          wire = await readBody(req, maxBodyBytes, AbortSignal.any([requestSignal, deadline]), reserveChunk)
+        } catch (e) {
+          if (e.bodyLimit) rejectBody(e)
+          if (e.status === 503) reject(route, 503, 'Gateway is at capacity.', '503 BUSY')
+          throw new InputError('Request upload was interrupted.', 408)
+        }
+        try { parsed = JSON.parse(wire) } catch {}
+        check(parsed && typeof parsed === 'object' && !Array.isArray(parsed), 'Automatic routing requires a JSON object.')
+        check(routeRevision === registry.routeRevision, 'Settings changed while receiving the request. Please retry.', 409)
+      }
+      let candidates = router.plan({ route, routes, routing, path: req.url, headers: req.headers, body: parsed, available })
+      if (!candidates.length) reject(route, 503, 'No compatible provider is available. For provider-managed history, use its pinned profile.', '503 BUSY')
+      // Keep the router's order for ready providers, but use another ready
+      // member before waiting behind a saturated member. Once a request has
+      // entered a provider queue, later requests cannot bypass it.
+      const ready = candidates.filter(candidate => providerQueue.hasImmediateSlot(candidate))
+      if (ready.length) candidates = [...ready, ...candidates.filter(candidate => !ready.includes(candidate))]
+      let remaining = candidates[0].profile.maxAttempts
+      let stopAt = acceptedAt + candidates[0].profile.timeoutSec * 1000
+      let previous
+      for (let i = 0; i < candidates.length && remaining > 0; i++) {
+        const candidate = candidates[i]
+        if (Date.now() >= stopAt) reject(candidate, 504, 'Gateway request deadline expired.', '504 Gateway Timeout')
+        const { provider: p, profile: r } = candidate
+        if (res.destroyed) return
+        if (previous && !health.available(p) && i + 1 < candidates.length) continue
+        // A later profile may shorten the shared deadline. The next hop
+        // cannot extend it, even if its own timeout would be more generous.
+        stopAt = Math.min(stopAt, acceptedAt + r.timeoutSec * 1000)
+        remaining = Math.min(remaining, r.maxAttempts)
+        if (Date.now() >= stopAt) reject(candidate, 504, 'Gateway request deadline expired.', '504 Gateway Timeout')
+        const call = meter.begin(req, candidate, token)
+        if (previous) call.rerouted(previous)
+        const started = performance.now()
+        const waitController = new AbortController()
+        const waitMs = Math.max(1, stopAt - Date.now())
+        const waitTimer = setTimeout(() => waitController.abort(), waitMs)
+        waitTimer.unref?.()
+        const waitSignal = AbortSignal.any([requestSignal, waitController.signal])
+        try {
+          const result = await providerQueue.run(candidate, async () => {
+            clearTimeout(waitTimer)
+            if (Date.now() >= stopAt) throw new InputError('Gateway request deadline expired.', 504)
+            call.admitted?.()
+            try {
+              call.healthLease(health.admit(p))
+            } catch (error) {
+              call.finish('503 CIRCUIT OPEN')
+              throw error
+            }
+            return relay(req, res, {
+              provider: p, profile: r, keyId: candidate.keyId, history, call, retry: { ...retry, maxBodyBytes }, reserve, reserveChunk,
+              signal: requestSignal, wire, parsed, maxInputTokens: defaultMaxInputTokens, recoveryCache,
+              pauseProvider: delay => providerQueue.pause(p, delay),
+              remaining, stopAt, allowFailover: Boolean(inference && i + 1 < candidates.length &&
+                !Object.hasOwn(req.headers, 'idempotency-key')),
+            })
+          }, {
+            signal: waitSignal,
+            onQueued: position => call.queued(position),
+          })
+          if (result.success && inference) router.success(candidate, performance.now() - started)
+          if (!result.failover) return
+          remaining -= result.attempts
+          previous = p.id
+        } catch (error) {
+          if (error instanceof ProviderQueueClosed || error.code === 'GATEWAY_STOPPING') {
+            call.finish('503 STOPPED')
+            throw new InputError('Gateway is shutting down.', 503, 'gateway_stopping')
+          }
+          if (waitController.signal.aborted && !requestSignal.aborted) {
+            call.finish('504 Gateway Timeout')
+            throw new InputError('Gateway request deadline expired.', 504, 'gateway_timeout')
+          }
+          if (error.code === 'CLIENT_GONE' || (requestSignal.aborted && res.destroyed)) {
+            call.finish('CLIENT GONE')
+            if (res.destroyed) return
+            throw new InputError('Client disconnected while waiting for a provider slot.', 408, 'client_gone')
+          }
+          call.finish('RELAY ERR')
+          throw error
+        } finally {
+          clearTimeout(waitTimer)
+          buffered -= extra
+          extra = 0
+        }
+      }
+      throw new InputError('No further provider is available.', 503)
     } finally {
-      buffered -= reserved
+      req.off('aborted', abortClient)
+      req.off('error', abortClient)
+      res.off('error', abortClient)
+      res.off('close', abortClient)
       calls--
-      const profileLeft = profileCounts.get(profile.id) - 1
-      if (profileLeft) profileCounts.set(profile.id, profileLeft)
-      else profileCounts.delete(profile.id)
-      const left = counts.get(provider.id) - 1
-      if (left) counts.set(provider.id, left)
-      else counts.delete(provider.id)
+      buffered -= initial + extra
     }
   }
 
@@ -351,7 +488,14 @@ export function createGateway({
         relay: registry.running ? 'online' : 'stopped',
       })
     }
-    if (route === '/stats' || route === '/v1' || route.startsWith('/v1/')) return forward(req, res)
+    if (route === '/claude-desktop' || route.startsWith('/claude-desktop/')) {
+      const suffix = req.url.slice('/claude-desktop'.length)
+      req.url = /^\/v1(?:beta)?(?:\/|$)/.test(suffix)
+        ? suffix
+        : '/v1/messages' + (suffix.startsWith('?') ? suffix : '')
+      return forward(req, res)
+    }
+    if (route === '/stats' || route === '/v1' || route.startsWith('/v1/') || detectProtocol(req.url) === 'google') return forward(req, res)
     check(local(req), 'Use the local gateway address.', 403)
     check(!closing, 'Gateway is shutting down.', 503)
     if (route === '/' || route === '/portal/') return res.writeHead(302, { location: '/portal' }).end()
@@ -411,6 +555,20 @@ export function createGateway({
       res.setHeader('set-cookie', `${cookieName}=; Path=/portal; HttpOnly; SameSite=Strict; Max-Age=0`)
       return send(res, { ok: true })
     }
+    if (['codex-preview', 'codex-apply', 'codex-undo'].includes(action)) {
+      check(codex, 'Codex setup is unavailable in this gateway.', 403)
+      check(req.headers.origin === 'http://' + req.headers.host, 'Use the local dashboard to update Codex.', 403)
+      return send(res, codex(action, input, ticket))
+    }
+    if (['harness-preview', 'harness-apply', 'harness-undo'].includes(action)) {
+      check(harness || (input.appId === 'codex' && codex), 'Harness setup is unavailable in this gateway.', 403)
+      check(req.headers.origin === 'http://' + req.headers.host, 'Use the local dashboard to update harness settings.', 403)
+      if (input.appId === 'codex') {
+        const codexAction = { 'harness-preview': 'codex-preview', 'harness-apply': 'codex-apply', 'harness-undo': 'codex-undo' }[action]
+        return send(res, { ...codex(codexAction, input, ticket), appId: 'codex', app: 'Codex' })
+      }
+      return send(res, harness.run(action, input, ticket))
+    }
     if (action === 'test') {
       check(probes < 4, 'Too many connection checks. Try again shortly.', 503)
       const p = registry.draft(input)
@@ -432,10 +590,29 @@ export function createGateway({
         probes--
       }
     }
+    if (action === 'reset-health' || action === 'clear-fold-cache') {
+      check(input.revision === registry.revision, 'Settings changed. Refresh and try again.', 409)
+      if (action === 'reset-health') {
+        const id = input.providerId ?? input.id
+        const providers = new Map(registry.routes().map(item => [item.provider.id, item.provider]))
+        if (id !== undefined) check(providers.has(id), 'Provider not found.', 404)
+        for (const p of providers.values()) if (id === undefined || p.id === id) {
+          health.reset(p)
+          router.reset(p)
+        }
+      } else {
+        history.clearFoldCache()
+        recoveryCache.clear()
+      }
+      events.changed()
+      return send(res, { ok: true, config: settings() })
+    }
     const draft = action === 'provider' ? registry.draft(input) : null
+    if (draft) check(draft.model, 'Select a model before saving this provider.')
     const keepCheck = draft && input.id && registry.matches(input.id, draft)
     const result = registry.edit(action, input)
     if (action === 'reveal') return send(res, result)
+    router.configure(registry.routing)
     if (action === 'provider-delete') snapshots.delete(input.id)
     if (draft && !keepCheck) {
       snapshots.delete(input.id)
@@ -459,11 +636,18 @@ export function createGateway({
           res.setHeader('www-authenticate', 'Bearer')
         if (error.retryAt)
           res.setHeader('retry-after', String(Math.max(1, Math.ceil((error.retryAt - Date.now()) / 1000))))
+        const clientProtocol = detectProtocol(req.url)
+        if (clientProtocol === 'anthropic' || clientProtocol === 'google') {
+          const status = expected ? error.status : 500
+          const code = expected && error.code ? error.code : 'gateway_error'
+          return send(res, protocolErrorBody(clientProtocol, code, expected ? error.message : 'Gateway operation failed.', status), status)
+        }
         send(
           res,
           {
             error: {
               type: 'gateway_error',
+              ...(expected && error.code && { code: error.code }),
               message: expected ? error.message : 'Gateway operation failed. Check local storage.',
             },
           },
@@ -477,6 +661,7 @@ export function createGateway({
   function close() {
     if (stopping) return stopping
     closing = true
+    providerQueue.close()
     events.close()
     sessions.clear()
     stopping = new Promise(resolve => {

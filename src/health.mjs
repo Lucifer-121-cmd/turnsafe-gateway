@@ -19,6 +19,7 @@ export function providerHealth({
   threshold = 5,
   cooldownMs = 30000,
   historySize = 120,
+  now: clock = () => Date.now(),
 } = {}) {
   const rows = new Map()
   const key = provider => provider.id + '\0' + provider.account
@@ -51,9 +52,27 @@ export function providerHealth({
   const clean = (row, now) => {
     while (row.events.length && now - row.events[0].at > windowMs) row.events.shift()
   }
+  // Checking a whole pool must not reserve a half-open probe on each provider.
+  // The caller must still acquire a lease with admit() just before delivery.
+  function available(provider) {
+    if (provider.enabled === false) return false
+    const row = rows.get(key(provider))
+    return !row || (!row.probe && row.openUntil <= clock())
+  }
+  function reset(provider) {
+    const row = rows.get(key(provider))
+    if (!row) return false
+    // Only reset the circuit. Late requests can still contribute to historical
+    // metrics but cannot close or re-trip the circuit after a manual reset.
+    row.generation++
+    row.events.length = 0
+    row.openUntil = 0
+    row.probe = false
+    return true
+  }
   function admit(provider) {
     const row = take(provider)
-    const now = Date.now()
+    const now = clock()
     clean(row, now)
     if (row.openUntil > now) throw new CircuitOpen(row.openUntil)
     let probe = false
@@ -72,12 +91,12 @@ export function providerHealth({
       row.probe = false
       // A local cancellation or admission limit gave us no recovery signal.
       // Allow the next normal request to take the same half-open slot.
-      row.openUntil = Date.now()
+      row.openUntil = clock()
     }
   }
   function record(provider, successful, status, elapsed, cause, lease) {
     const row = take(provider)
-    const now = Date.now()
+    const now = clock()
     clean(row, now)
     row.requests++
     row.lastStatus = status
@@ -124,15 +143,16 @@ export function providerHealth({
     }
   }
   function snapshot(providers) {
+    const now = clock()
     const allowed = new Map(providers.map(provider => [key(provider), provider]))
     return [...rows.values()]
       .filter(row => allowed.has(row.id))
       .map(row => {
-        clean(row, Date.now())
+        clean(row, now)
         return {
           providerId: row.providerId,
           name: allowed.get(row.id).name,
-          state: row.openUntil > Date.now() ? 'open' : row.openUntil ? 'half-open' : 'closed',
+          state: row.openUntil > now ? 'open' : row.openUntil ? 'half-open' : 'closed',
           retryAt: row.openUntil || null,
           recentFailures: row.events.length,
           requests: row.requests,
@@ -146,5 +166,5 @@ export function providerHealth({
         }
       })
   }
-  return { admit, abandon, record, snapshot }
+  return { admit, abandon, record, snapshot, available, reset }
 }

@@ -158,14 +158,23 @@ try {
   assert.equal(location.hash, '')
   assert.equal(get('#shell').hidden, false)
   fill('First', base + '/v1', 'fixture-one')
-  set('[name="model"]', 'demo-model')
-  click('[data-do="test-provider"]')
-  await until(() => q('[data-result]')?.textContent.includes('Catalog verified'), 'catalog')
+  async function chooseModel() {
+    click('[data-do="fetch-models"]')
+    await until(() => get('#catalog-status').textContent.includes('Catalog verified'), 'catalog')
+    set('#provider-model', 'demo-model')
+  }
+  await chooseModel()
   assert.equal(registry.view().providers.length, 0)
   click('[name="mode"][value="combined"]')
   click('#provider-form [type="submit"]')
   await until(() => q('#guide'), 'saved without live metrics')
-  assert.equal(registry.view().profiles[0].mode, 'combined')
+  const defaults = registry.view().profiles[0]
+  assert.equal(defaults.mode, 'combined')
+  assert.equal(defaults.inputLimitEnabled, false)
+  assert.equal(defaults.reasoningPolicy, 'stable')
+  assert.equal(defaults.foldStyle, 'lossless')
+  assert.equal(defaults.foldStrategy, 'classic')
+  assert.equal(registry.routing.mode, 'manual')
   assert.ok(!get('#local-key').value)
   click('[data-do="reveal"]')
   await until(() => get('#local-key').value.length === 48, 'key revealed')
@@ -177,6 +186,68 @@ try {
   await until(() => get('[data-result]').textContent.includes('completed'), 'inference')
   assert.equal(attempts.at(-1).url, '/v1/responses')
   assert.ok(!attempts.at(-1).body.includes(first))
+  // Hold a stream open after a heartbeat. Fire only the dashboard deadline
+  // on demand so the timeout and cancellation paths are deterministic.
+  const realFetch = globalThis.fetch
+  const realSetTimeout = globalThis.setTimeout
+  const waitLimitSec = defaults.timeoutSec + 10
+  const cancelTest = '[data-do="cancel-inference"]'
+  const result = () => get('#guide [data-result]').textContent
+  let expire, testSignal
+  try {
+    globalThis.setTimeout = (callback, ms, ...args) => {
+      if (ms !== waitLimitSec * 1000) return realSetTimeout(callback, ms, ...args)
+      expire = callback
+      return realSetTimeout(callback, ms, ...args).unref()
+    }
+    globalThis.fetch = async (url, options) => {
+      if (url !== '/v1/responses') return realFetch(url, options)
+      const { signal } = options
+      testSignal = signal
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(': waiting\n\n'))
+          signal.addEventListener('abort', () => controller.error(signal.reason), { once: true })
+        },
+      }))
+    }
+    for (const reason of ['TimeoutError', 'AbortError']) {
+      expire = testSignal = undefined
+      assert.equal(get(cancelTest).hidden, true)
+      click('#inference-form button')
+      await checkDialog()
+      await until(() => !get(cancelTest).hidden, 'cancel control shown')
+      assert.ok(result().includes(defaults.timeoutSec + ' seconds'))
+      assert.equal(get('#guide-controls').inert, true)
+      assert.ok(!get('#guide-controls').contains(get(cancelTest)))
+      assert.equal(testSignal.aborted, false)
+      assert.equal(typeof expire, 'function')
+      if (reason === 'TimeoutError') expire()
+      else click(cancelTest)
+      await until(() => get(cancelTest).hidden, 'test finished')
+      assert.equal(testSignal.reason.name, reason)
+      if (reason === 'TimeoutError') {
+        assert.ok(result().includes('stopped waiting after ' + waitLimitSec + ' seconds'))
+        assert.match(result(), /Completion is unconfirmed/)
+      } else assert.match(result(), /Test cancelled in the dashboard/)
+      assert.match(result(), /Check Activity before retrying/)
+      assert.equal(get('#guide-controls').inert, false)
+      assert.equal(get('#inference-form button').disabled, false)
+      assert.equal(get('#close').disabled, false)
+    }
+    // The local heartbeat starts HTTP 200, but the result is still a failure.
+    globalThis.fetch = async (url, options) => url === '/v1/responses'
+      ? new Response(': waiting\n\nevent: error\ndata: {"error":{"code":"timeout"}}\n\n')
+      : realFetch(url, options)
+    click('#inference-form button')
+    await checkDialog()
+    await until(() => result().includes('timed out'), 'timeout after heartbeat')
+    assert.doesNotMatch(result(), /HTTP 200|completed/)
+  } finally {
+    globalThis.fetch = realFetch
+    globalThis.setTimeout = realSetTimeout
+  }
+  console.log('Verified dashboard deadline, cancellation during a stream and restored setup controls')
   offline = false
   stream.send()
   click('#close')
@@ -201,6 +272,7 @@ try {
   fill('Renamed', base + '/alternate', '')
   assert.ok(get('[name="apiKey"]').required)
   set('[name="apiKey"]', 'fixture-two')
+  await chooseModel()
   click('#provider-form [type="submit"]')
   await checkDialog()
   await until(() => !get('#drawer').open, 'save edit')
@@ -211,6 +283,7 @@ try {
   click('#page-actions [data-do="add-provider"]')
   await wait(1)
   fill('Second', base + '/v1', 'fixture-three')
+  await chooseModel()
   click('#provider-form [type="submit"]')
   await until(() => q('#guide'), 'second provider')
   click('#close')
@@ -223,9 +296,16 @@ try {
   await wait(1)
   click('[name="mode"][value="turnsafe"]')
   assert.equal(get('[data-history]').hidden, false)
+  assert.equal(get('[name="reasoningPolicy"]').value, 'stable')
+  assert.equal(get('[name="inputLimitEnabled"]').checked, false)
+  assert.equal(get('[name="autoCompact"]').disabled, true)
+  set('[name="foldStrategy"]', 'windowed')
   set('[name="keepTurns"]', '65')
+  assert.equal(get('[name="retainTurns"]').value, '45')
   set('[name="foldStyle"]', 'standalone')
   assert.equal(get('[data-reasoning-policy]').hidden, true)
+  assert.equal(get('[name="foldStrategy"]').value, 'classic')
+  assert.equal(get('[name="foldStrategy"]').disabled, true)
   assert.match(get('#fold-help').textContent, /Reasoning items/)
   click('#profile-form button')
   await checkDialog()
@@ -274,6 +354,38 @@ try {
   await page('sessions')
   assert.ok(get('#session-rows').textContent.includes('Second'))
   assert.ok(!get('#session-rows').textContent.includes('Renamed'))
+  await page('providers')
+  const [one, two] = registry.view().profiles
+  set('#header-routing', 'round-robin')
+  await until(() => q('#routing-form'), 'routing editor')
+  assert.equal(get('#routing-form [name="mode"]').value, 'round-robin')
+  click('[data-member]:first-child [name="member"]')
+  click('[data-member]:last-child [name="member"]')
+  assert.ok(get('[data-weight]').hidden)
+  click('[name="sticky"]')
+  assert.ok(get('[name="stickyTtlSec"]').disabled)
+  click('#routing-form [type="submit"]')
+  await checkDialog()
+  await until(() => !get('#drawer').open, 'saved routing')
+  assert.deepEqual(registry.routing, {
+    mode: 'round-robin', sticky: false, stickyTtlSec: 1800,
+    members: [{ profileId: one.id, weight: 1 }, { profileId: two.id, weight: 1 }],
+  })
+  assert.ok(get('#header-active').disabled)
+  assert.equal(registry.authenticate(first).profile.id, one.id)
+  set('#header-routing', 'least-latency')
+  await until(() => q('#routing-form'), 'change routing mode')
+  assert.match(get('#routing-help').textContent, /fastest/)
+  click('#close')
+  assert.equal(registry.routing.mode, 'round-robin')
+  assert.equal(get('#header-routing').value, 'round-robin')
+  await page('analytics')
+  stream.send()
+  assert.ok(get('#engines').textContent.trim().length)
+  await page('recovery')
+  stream.send()
+  assert.ok(get('#events [data-do="trace"]'))
+  console.log('Verified routing persistence, cancellation, affinity settings, analytics and recovery')
   click('#pause')
   await checkDialog()
   await until(() => !registry.running, 'pause')
